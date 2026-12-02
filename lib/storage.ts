@@ -43,6 +43,7 @@ export type PayoutStatus = "PROCESSING" | "SETTLED" | "FAILED";
 
 export interface OrderMetadata {
   notes?: string;
+  network?: ZcashNetwork;
   item_condition?: string;
   item_description?: string;
   doorstep_address?: string;
@@ -54,6 +55,9 @@ export interface OrderMetadata {
   payout_status?: PayoutStatus;
   settled_at?: string;
   payout_error?: string;
+  payout_txid?: string;
+  payout_explorer_url?: string;
+  payout_lock_at?: string;
   dispatched_at?: string;
 }
 

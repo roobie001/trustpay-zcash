@@ -13,11 +13,15 @@ import {
   Wallet,
 } from "lucide-react";
 import type { EscrowOrder } from "@/lib/supabase";
-import { explorerTxUrl, formatZec, shortZcashAddress } from "@/lib/zcash";
+import {
+  explorerTxUrl,
+  formatZec,
+  isTestnetZcashAddress,
+  shortZcashAddress,
+} from "@/lib/zcash";
 import {
   parseOrderMetadata,
   type PayoutStatus,
-  getZcashNetwork,
 } from "@/lib/storage";
 import { cardClass, primaryButtonClass } from "@/lib/ui";
 
@@ -43,11 +47,14 @@ export function SellerSettlementCard({
   const [retrying, setRetrying] = useState(false);
 
   const totalPayout = Number(order.amount) + Number(order.delivery_fee);
-  const txid = order.release_txid || "mock_relayer_txid_released";
+  const txid = order.release_txid || "";
   const isTestnet =
-    getZcashNetwork() === "testnet" ||
-    order.escrow_vault_address.startsWith("utest1") ||
-    order.escrow_vault_address.startsWith("tm");
+    metadata.network === "testnet"
+      ? true
+      : metadata.network === "mainnet"
+      ? false
+      : isTestnetZcashAddress(order.escrow_vault_address || order.vendor_address || "");
+  const explorerHref = txid ? metadata.payout_explorer_url || explorerTxUrl(txid, isTestnet) : null;
 
   const [testnetSecondsLeft, setTestnetSecondsLeft] = useState<number | null>(() =>
     isTestnet && payoutStatus === "PROCESSING" ? 15 : null
@@ -201,26 +208,32 @@ export function SellerSettlementCard({
             <div className="flex items-center justify-between">
               <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">Broadcast Transaction ID (txid)</span>
               <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => void copyValue(txid, "txid")}
-                  className="inline-flex min-h-[28px] items-center gap-1 rounded-md px-2 py-0.5 text-xs font-medium text-amber-400 transition-colors hover:bg-amber-500/10 hover:text-amber-300"
-                >
-                  {copiedTxid ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-                  {copiedTxid ? "Copied" : "Copy"}
-                </button>
-                <a
-                  href={explorerTxUrl(txid, isTestnet)}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex min-h-[28px] items-center gap-1 rounded-md px-2 py-0.5 text-xs text-slate-400 transition-colors hover:bg-white/10 hover:text-white"
-                >
-                  <ExternalLink className="h-3 w-3" />
-                  Explorer
-                </a>
+                {txid && (
+                  <button
+                    type="button"
+                    onClick={() => void copyValue(txid, "txid")}
+                    className="inline-flex min-h-[28px] items-center gap-1 rounded-md px-2 py-0.5 text-xs font-medium text-amber-400 transition-colors hover:bg-amber-500/10 hover:text-amber-300"
+                  >
+                    {copiedTxid ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                    {copiedTxid ? "Copied" : "Copy"}
+                  </button>
+                )}
+                {explorerHref && (
+                  <a
+                    href={explorerHref}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex min-h-[28px] items-center gap-1 rounded-md px-2 py-0.5 text-xs text-slate-400 transition-colors hover:bg-white/10 hover:text-white"
+                  >
+                    <ExternalLink className="h-3 w-3" />
+                    Explorer
+                  </a>
+                )}
               </div>
             </div>
-            <p className="mt-1.5 break-all select-all font-mono text-xs text-slate-200">{txid}</p>
+            <p className="mt-1.5 break-all select-all font-mono text-xs text-slate-200">
+              {txid || "Pending on-chain broadcast"}
+            </p>
           </div>
 
           {/* Action Button */}
@@ -275,18 +288,20 @@ export function SellerSettlementCard({
             <div>
               <span className="block text-xs font-semibold uppercase tracking-wider text-slate-400">Settlement Tx Hash</span>
               <span className="mt-0.5 block font-mono text-xs text-slate-200 select-all">
-                {txid.slice(0, 16)}…{txid.slice(-12)}
+                {txid ? `${txid.slice(0, 16)}…${txid.slice(-12)}` : "Pending"}
               </span>
             </div>
-            <a
-              href={explorerTxUrl(txid)}
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1 text-xs font-medium text-amber-400 transition-colors hover:bg-slate-700 hover:text-amber-300"
-            >
-              <ExternalLink className="h-3.5 w-3.5" />
-              Verify on Chain
-            </a>
+            {explorerHref && (
+              <a
+                href={explorerHref}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1 text-xs font-medium text-amber-400 transition-colors hover:bg-slate-700 hover:text-amber-300"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                Verify on Chain
+              </a>
+            )}
           </div>
         </div>
       )}

@@ -257,11 +257,10 @@ export function ZcashCheckoutModal({
                 setError(null);
                 setVerifyError(null);
               }}
-              className={`flex min-h-[42px] items-center justify-center gap-2 rounded-lg px-2 text-xs font-semibold transition-colors ${
-                tab === id
-                  ? "bg-amber-500 text-slate-950 shadow-sm"
-                  : "text-slate-400 hover:text-white"
-              }`}
+              className={`flex min-h-[42px] items-center justify-center gap-2 rounded-lg px-2 text-xs font-semibold transition-colors ${tab === id
+                ? "bg-amber-500 text-slate-950 shadow-sm"
+                : "text-slate-400 hover:text-white"
+                }`}
             >
               <Icon className="h-4 w-4 shrink-0" />
               <span>{label}</span>

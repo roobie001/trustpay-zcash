@@ -7,6 +7,7 @@ import {
   Check,
   CheckCircle2,
   Clock,
+  ExternalLink,
   LayoutDashboard,
   Loader2,
   RefreshCw,
@@ -15,7 +16,7 @@ import {
   X,
 } from "lucide-react";
 import { supabase, type EscrowOrder } from "@/lib/supabase";
-import { formatZec } from "@/lib/zcash";
+import { explorerTxUrl, formatZec, isTestnetZcashAddress } from "@/lib/zcash";
 import { formatZecEquivalents, getZecRates, type ZecRates } from "@/lib/format";
 import {
   getRecentDeals,
@@ -373,7 +374,28 @@ export function SellerDashboard({ open, onClose, initialLookup }: SellerDashboar
                       </div>
 
                       {/* Actions */}
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {ord.release_txid && (
+                          <a
+                            href={
+                              metadata.payout_explorer_url ||
+                              explorerTxUrl(
+                                ord.release_txid,
+                                metadata.network === "testnet"
+                                  ? true
+                                  : metadata.network === "mainnet"
+                                  ? false
+                                  : isTestnetZcashAddress(ord.escrow_vault_address || ord.vendor_address)
+                              )
+                            }
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 text-xs font-semibold text-emerald-300 transition-colors hover:bg-emerald-500/20"
+                          >
+                            <ExternalLink className="h-3.5 w-3.5" />
+                            Explorer Tx
+                          </a>
+                        )}
                         {isReleased && payoutStatus === "PROCESSING" && (
                           <button
                             type="button"

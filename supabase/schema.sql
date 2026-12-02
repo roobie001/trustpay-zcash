@@ -48,6 +48,8 @@ alter table escrow_orders add column if not exists buyer_address text;
 alter table escrow_orders add column if not exists fund_txid text;
 alter table escrow_orders add column if not exists release_txid text;
 alter table escrow_orders add column if not exists paid_at timestamptz;
+alter table escrow_orders add column if not exists network text check (network in ('testnet', 'mainnet'));
+alter table escrow_orders add column if not exists settled_at timestamptz;
 
 create table if not exists escrow_order_secrets (
   order_id uuid primary key references escrow_orders (id) on delete cascade,

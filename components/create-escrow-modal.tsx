@@ -222,9 +222,14 @@ export function CreateEscrowModal({ open, onClose }: Props) {
         item_description: deliveryNotes.trim() || undefined,
       });
 
-      const vault =
-        process.env.NEXT_PUBLIC_ZCASH_ESCROW_VAULT_ADDRESS ||
-        "utest1qx0z2p4lm9xwh3fe6jc0nj6qfmyj5sd5tere2kvvgsgvp8phempuhtykfy4gy3qdkaxak60svsq409dg7auxmmeaqutrg6jgevpew9a3";
+      const networkVaultFallback =
+        network === "mainnet"
+          ? process.env.NEXT_PUBLIC_ZCASH_MAINNET_VAULT_ADDRESS ||
+            process.env.NEXT_PUBLIC_ZCASH_ESCROW_VAULT_ADDRESS ||
+            seller.payout_address
+          : process.env.NEXT_PUBLIC_ZCASH_TESTNET_VAULT_ADDRESS ||
+            process.env.NEXT_PUBLIC_ZCASH_ESCROW_VAULT_ADDRESS ||
+            "utest1qx0z2p4lm9xwh3fe6jc0nj6qfmyj5sd5tere2kvvgsgvp8phempuhtykfy4gy3qdkaxak60svsq409dg7auxmmeaqutrg6jgevpew9a3";
 
       const phone = toE164(dialCode, sellerPhone) || sellerPhone.trim();
 
@@ -233,12 +238,13 @@ export function CreateEscrowModal({ open, onClose }: Props) {
         amount: amountZec,
         delivery_fee: feeZec,
         delivery_notes: encodedNotes,
+        network,
         seller_id: seller.id,
         seller_secret_token: sellerToken,
         seller_name: seller.store_name,
         seller_phone: phone,
         vendor_address: payout,
-        escrow_vault_address: vault,
+        escrow_vault_address: networkVaultFallback,
       };
 
       const response = await fetch("/api/orders", {

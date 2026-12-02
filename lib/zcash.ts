@@ -42,13 +42,19 @@ declare global {
 export function isZcashAddress(value: string): boolean {
   if (typeof value !== "string") return false;
   const address = value.trim();
-  return /^(?:u1|utest1|zs1|ztestsapling1|t1|t3|tm)[a-z0-9]{20,}$/i.test(address);
+  return /^(?:u1|utest1|zs1|ztestsapling1|t1|t3|tm|t2)[a-z0-9]{20,}$/i.test(address);
 }
 
 export function isTestnetZcashAddress(value: string): boolean {
   if (typeof value !== "string") return false;
   const address = value.trim();
-  return /^(?:utest1|ztestsapling1|tm)[a-z0-9]{20,}$/i.test(address);
+  return /^(?:utest1|ztestsapling1|tm|t2)[a-z0-9]{20,}$/i.test(address);
+}
+
+export function isMainnetZcashAddress(value: string): boolean {
+  if (typeof value !== "string") return false;
+  const address = value.trim();
+  return /^(?:u1|zs1|t1|t3)[a-z0-9]{20,}$/i.test(address);
 }
 
 export function isValidZecInput(value: string): boolean {
@@ -73,12 +79,18 @@ export function hasInjectedZcashWallet(): boolean {
 export function explorerTxUrl(txid: string, isTestnet?: boolean): string {
   const cleanTxid = encodeURIComponent(txid.trim());
   if (isTestnet) {
-    return `https://explorer.testnet.zec.rocks/tx/${cleanTxid}`;
+    const testnetBase =
+      process.env.NEXT_PUBLIC_ZCASH_TESTNET_EXPLORER_URL?.trim() ||
+      "https://testnet.zcashexplorer.app/transactions";
+    return `${testnetBase.replace(/\/$/, "")}/${cleanTxid}`;
   }
-  const base =
-    process.env.NEXT_PUBLIC_ZCASH_EXPLORER_URL ??
-    "https://explorer.zec.rocks/tx";
-  return `${base.replace(/\/$/, "")}/${cleanTxid}`;
+  const configuredMainnet = process.env.NEXT_PUBLIC_ZCASH_MAINNET_EXPLORER_URL?.trim();
+  const legacyExplorer = process.env.NEXT_PUBLIC_ZCASH_EXPLORER_URL?.trim();
+  const mainnetBase =
+    configuredMainnet ||
+    (legacyExplorer && !/test/i.test(legacyExplorer) ? legacyExplorer : null) ||
+    "https://mainnet.zcashexplorer.app/transactions";
+  return `${mainnetBase.replace(/\/$/, "")}/${cleanTxid}`;
 }
 
 export function getZcashExplorerTxUrl(txid: string, isTestnet = false): string {

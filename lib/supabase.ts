@@ -31,6 +31,7 @@ export type EscrowOrder = {
   amount: number; // ZEC
   delivery_fee: number; // ZEC
   delivery_notes: string | null;
+  network?: "testnet" | "mainnet" | null;
   seller_name: string;
   seller_phone: string;
   seller_id: string | null;

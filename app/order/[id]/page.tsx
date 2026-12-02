@@ -296,12 +296,18 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
     setBusy(true);
     setError(null);
     try {
-      const response = await fetch(`/api/orders/${id}/release`, { method: "POST" });
+      const response = await fetch(`/api/orders/${id}/release`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+      });
       const data = (await response.json()) as {
         success?: boolean;
         status?: string;
         payoutTxid?: string;
         txid?: string;
+        explorerUrl?: string;
+        delivery_notes?: string;
         error?: string;
       };
 
@@ -309,15 +315,20 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
         throw new Error(data.error ?? `Release failed with status ${response.status}.`);
       }
 
+      const finalTxid = data.txid ?? data.payoutTxid;
       setOrder((current) =>
         current
           ? {
-            ...current,
-            status: "FUNDS_RELEASED",
-            release_txid: data.payoutTxid ?? data.txid ?? current.release_txid,
-          }
+              ...current,
+              status: "FUNDS_RELEASED",
+              release_txid: finalTxid ?? current.release_txid,
+              delivery_notes: data.delivery_notes ?? current.delivery_notes,
+            }
           : current
       );
+      if (finalTxid) {
+        updateDealStatus(id, "FUNDS_RELEASED", finalTxid);
+      }
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Unable to release funds.");
     } finally {
@@ -432,8 +443,16 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
   // Strict role separation: Only authorized sellers (with verified key) have seller view
   const isSeller = Boolean(sellerAuthorized && activeSellerKey);
   const isBuyer = !isSeller;
-  const isTestnet = isTestnetZcashAddress(order.escrow_vault_address || order.vendor_address || "");
+  const isTestnet =
+    metadata.network === "testnet"
+      ? true
+      : metadata.network === "mainnet"
+      ? false
+      : isTestnetZcashAddress(order.escrow_vault_address || order.vendor_address || "");
   const depositTxid = order.deposit_txid || order.fund_txid;
+  const payoutExplorerHref = order.release_txid
+    ? metadata.payout_explorer_url || explorerTxUrl(order.release_txid, isTestnet)
+    : null;
 
   // Buyer full delivery address (optional for digital/pickup orders)
   const rawBuyerAddress =
@@ -588,14 +607,27 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
 
       {/* Released Banner */}
       {released && !isDisputed && (
-        <div className="mb-5 flex items-center gap-3.5 rounded-2xl border border-emerald-500/30 bg-emerald-500/10 p-4 sm:p-5 text-xs text-emerald-200 shadow-sm">
-          <ShieldCheck className="h-5 w-5 shrink-0 text-emerald-400" />
-          <div>
-            <p className="font-semibold text-emerald-300 text-sm">Escrow Delivered &amp; Funds Released</p>
-            <p className="mt-0.5 text-emerald-200/90 text-xs">
-              The buyer confirmed delivery. Shielded payment has been broadcast to the vendor.
-            </p>
+        <div className="mb-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 rounded-2xl border border-emerald-500/30 bg-emerald-500/10 p-4 sm:p-5 text-xs text-emerald-200 shadow-sm">
+          <div className="flex items-center gap-3.5">
+            <ShieldCheck className="h-5 w-5 shrink-0 text-emerald-400" />
+            <div>
+              <p className="font-semibold text-emerald-300 text-sm">Escrow Delivered &amp; Funds Released</p>
+              <p className="mt-0.5 text-emerald-200/90 text-xs">
+                The buyer confirmed delivery. On-chain ZEC payout has been broadcast to the vendor.
+              </p>
+            </div>
           </div>
+          {payoutExplorerHref && (
+            <a
+              href={payoutExplorerHref}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/20 px-3.5 py-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/30 transition"
+            >
+              <span>View Payout Tx</span>
+              <ExternalLink className="h-3.5 w-3.5" />
+            </a>
+          )}
         </div>
       )}
 
@@ -952,8 +984,8 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
               disabled={busy}
               className={`${primaryButtonClass} w-full py-4 text-base font-bold`}
             >
-              <Wallet className="h-5 w-5" />
-              {busy ? "Broadcasting shielded payout…" : `Confirm Delivery & Release ${formatZec(total)}`}
+              {busy ? <Loader2 className="h-5 w-5 animate-spin" /> : <Wallet className="h-5 w-5" />}
+              {busy ? "Broadcasting ZEC Payout..." : `Confirm Delivery & Release ${formatZec(total)}`}
             </button>
           )}
 
@@ -1030,9 +1062,15 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
                   {order.paid_at ? new Date(order.paid_at).toLocaleString() : new Date(order.created_at).toLocaleString()}
                 </span>
                 {depositTxid && (
-                  <p className="font-mono text-[11px] text-slate-400">
-                    Tx: {depositTxid.slice(0, 10)}…{depositTxid.slice(-8)}
-                  </p>
+                  <a
+                    href={explorerTxUrl(depositTxid, isTestnet)}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="mt-0.5 inline-flex items-center gap-1 font-mono text-[11px] text-amber-400 hover:underline"
+                  >
+                    <span>Tx: {depositTxid.slice(0, 10)}…{depositTxid.slice(-8)}</span>
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
                 )}
               </div>
             </div>
@@ -1057,10 +1095,16 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
                 <span className="font-mono text-emerald-400 font-semibold tabular-nums">
                   {metadata.settled_at ? new Date(metadata.settled_at).toLocaleString() : new Date().toLocaleString()}
                 </span>
-                {order.release_txid && (
-                  <p className="font-mono text-[11px] text-slate-400">
-                    Payout Tx: {order.release_txid.slice(0, 10)}…{order.release_txid.slice(-8)}
-                  </p>
+                {order.release_txid && payoutExplorerHref && (
+                  <a
+                    href={payoutExplorerHref}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="mt-0.5 inline-flex items-center gap-1 font-mono text-[11px] text-emerald-300 hover:underline"
+                  >
+                    <span>Payout Tx: {order.release_txid.slice(0, 10)}…{order.release_txid.slice(-8)}</span>
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
                 )}
               </div>
             </div>

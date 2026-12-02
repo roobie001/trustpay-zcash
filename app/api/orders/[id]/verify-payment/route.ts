@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
+import { resolveOrderNetwork } from "@/lib/zcash-config";
 import {
-  detectNetworkFromVaultAddress,
+  findDepositUtxoForOrder,
   isValidZcashTxid,
   scanViewingKeyForOrder,
   verifyOnChainTx,
@@ -23,7 +24,9 @@ export async function GET(_request: NextRequest, { params }: RouteContext) {
   const admin = getSupabaseAdmin();
   const { data: order, error } = await admin
     .from("escrow_orders")
-    .select("id, status, amount, delivery_fee, escrow_vault_address, deposit_txid, fund_txid, funded_at, confirmations")
+    .select(
+      "id, status, amount, delivery_fee, escrow_vault_address, vendor_address, delivery_notes, deposit_txid, fund_txid, funded_at, confirmations"
+    )
     .eq("id", id)
     .maybeSingle();
 
@@ -46,10 +49,10 @@ export async function GET(_request: NextRequest, { params }: RouteContext) {
     });
   }
 
-  const network = detectNetworkFromVaultAddress(order.escrow_vault_address);
+  const network = resolveOrderNetwork(order);
   const totalAmount = Number(order.amount) + Number(order.delivery_fee || 0);
 
-  // Check if viewing key or indexer picked up the deposit
+  // 1. Check shielded viewing key indexer (if configured)
   const scan = await scanViewingKeyForOrder(order.id, totalAmount, network);
   if (scan.found && scan.txid) {
     const now = new Date().toISOString();
@@ -73,6 +76,53 @@ export async function GET(_request: NextRequest, { params }: RouteContext) {
         status: "HELD_IN_ESCROW",
         txid: scan.txid,
         confirmations: scan.confirmations ?? 1,
+        network,
+      });
+    }
+  }
+
+  // 2. Check transparent UTXOs arriving at the Escrow Vault address (anti-replay protected)
+  const { data: claimedRows } = await admin
+    .from("escrow_orders")
+    .select("deposit_txid, fund_txid")
+    .or("deposit_txid.not.is.null,fund_txid.not.is.null")
+    .limit(500);
+
+  const claimedTxids = new Set<string>();
+  for (const row of claimedRows || []) {
+    if (row.deposit_txid) claimedTxids.add(String(row.deposit_txid).toLowerCase());
+    if (row.fund_txid) claimedTxids.add(String(row.fund_txid).toLowerCase());
+  }
+
+  const utxoMatch = await findDepositUtxoForOrder(
+    order.escrow_vault_address,
+    totalAmount,
+    network,
+    claimedTxids
+  );
+
+  if (utxoMatch.found && utxoMatch.txid) {
+    const now = new Date().toISOString();
+    const { error: updateError } = await admin
+      .from("escrow_orders")
+      .update({
+        status: "HELD_IN_ESCROW",
+        deposit_txid: utxoMatch.txid,
+        fund_txid: utxoMatch.txid,
+        funded_at: now,
+        paid_at: now,
+        confirmations: utxoMatch.confirmations ?? 1,
+      })
+      .eq("id", id)
+      .eq("status", "PENDING_PAYMENT");
+
+    if (!updateError) {
+      return NextResponse.json({
+        success: true,
+        verified: true,
+        status: "HELD_IN_ESCROW",
+        txid: utxoMatch.txid,
+        confirmations: utxoMatch.confirmations ?? 1,
         network,
       });
     }
@@ -112,7 +162,9 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
   // 1. Fetch current order
   const { data: order, error: fetchError } = await admin
     .from("escrow_orders")
-    .select("id, status, amount, delivery_fee, escrow_vault_address, deposit_txid, fund_txid")
+    .select(
+      "id, status, amount, delivery_fee, escrow_vault_address, vendor_address, delivery_notes, deposit_txid, fund_txid"
+    )
     .eq("id", id)
     .maybeSingle();
 
@@ -158,9 +210,13 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
     );
   }
 
-  // 3. Network Detection & On-Chain Verification
-  const network = detectNetworkFromVaultAddress(order.escrow_vault_address);
-  const verifyResult = await verifyOnChainTx(txid, network);
+  // 3. Network Detection & On-Chain Verification (tx existence + vault output + zatoshi amount)
+  const network = resolveOrderNetwork(order);
+  const totalAmount = Number(order.amount) + Number(order.delivery_fee || 0);
+  const verifyResult = await verifyOnChainTx(txid, network, {
+    vaultAddress: order.escrow_vault_address,
+    expectedAmountZec: totalAmount,
+  });
 
   if (!verifyResult.verified) {
     return NextResponse.json(
@@ -203,6 +259,7 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
     status: "HELD_IN_ESCROW",
     txid,
     confirmations: verifyResult.confirmations ?? 0,
+    receivedZatoshis: verifyResult.receivedZatoshis,
     network,
   });
 }

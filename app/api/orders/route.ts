@@ -1,7 +1,13 @@
 import { randomBytes } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
-import { isZcashAddress } from "@/lib/zcash";
+import { mergeOrderMetadata } from "@/lib/storage";
+import {
+  getZcashConfig,
+  resolveOrderNetwork,
+  validateZcashAddressForNetwork,
+  type ZcashNetwork,
+} from "@/lib/zcash-config";
 
 export const runtime = "nodejs";
 
@@ -14,6 +20,7 @@ interface CreateOrderBody {
   amount?: number;
   delivery_fee?: number;
   delivery_notes?: string;
+  network?: ZcashNetwork;
   seller_id?: string;
   seller_secret_token?: string;
   seller_name?: string;
@@ -38,6 +45,7 @@ export async function POST(request: NextRequest) {
     amount,
     delivery_fee = 0,
     delivery_notes,
+    network: requestedNetwork,
     seller_id,
     seller_secret_token,
     seller_name,
@@ -45,9 +53,20 @@ export async function POST(request: NextRequest) {
     vendor_address,
     escrow_vault_address: requestedVaultAddress,
   } = body;
-  const escrow_vault_address = typeof requestedVaultAddress === "string" && requestedVaultAddress.trim()
-    ? requestedVaultAddress.trim()
-    : process.env.NEXT_PUBLIC_ZCASH_ESCROW_VAULT_ADDRESS?.trim();
+
+  const network = resolveOrderNetwork({
+    network: requestedNetwork,
+    escrow_vault_address: requestedVaultAddress,
+    vendor_address,
+    delivery_notes,
+  });
+
+  const networkConfig = getZcashConfig(network);
+  const escrow_vault_address =
+    networkConfig.vaultAddress ||
+    (typeof requestedVaultAddress === "string" && requestedVaultAddress.trim()
+      ? requestedVaultAddress.trim()
+      : process.env.NEXT_PUBLIC_ZCASH_ESCROW_VAULT_ADDRESS?.trim());
 
   if (
     typeof item_title !== "string" ||
@@ -87,9 +106,10 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  if ((vendor_address && !isZcashAddress(vendor_address)) || !isZcashAddress(escrow_vault_address)) {
+  const vaultCheck = validateZcashAddressForNetwork(escrow_vault_address, network);
+  if (!vaultCheck.valid) {
     return NextResponse.json(
-      { success: false, error: "vendor_address and escrow_vault_address must be valid shielded Zcash addresses." },
+      { success: false, error: vaultCheck.error ?? "Invalid escrow_vault_address for network." },
       { status: 400 }
     );
   }
@@ -107,9 +127,18 @@ export async function POST(request: NextRequest) {
     const payoutAddress = typeof vendor_address === "string" && vendor_address.trim()
       ? vendor_address.trim()
       : seller.payout_address;
-    if (!isZcashAddress(payoutAddress)) {
-      return NextResponse.json({ success: false, error: "The payout address must be a valid Zcash address." }, { status: 400 });
+
+    const payoutCheck = validateZcashAddressForNetwork(payoutAddress, network);
+    if (!payoutCheck.valid) {
+      return NextResponse.json(
+        { success: false, error: payoutCheck.error ?? "The payout address must match the selected Zcash network." },
+        { status: 400 }
+      );
     }
+
+    const encodedDeliveryNotes = mergeOrderMetadata(delivery_notes?.trim() || null, {
+      network,
+    });
 
     const { data: order, error: insertError } = await admin
       .from("escrow_orders")
@@ -119,7 +148,7 @@ export async function POST(request: NextRequest) {
         delivery_fee,
         seller_name: seller_name?.trim() || seller.store_name,
         seller_phone: seller_phone.trim(),
-        delivery_notes: delivery_notes?.trim() || null,
+        delivery_notes: encodedDeliveryNotes,
         seller_id: seller.id,
         vendor_address: payoutAddress,
         escrow_vault_address: escrow_vault_address.trim(),
@@ -147,7 +176,13 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    return NextResponse.json({ success: true, id: order.id, sellerKey: sellerDashboardKey });
+    return NextResponse.json({
+      success: true,
+      id: order.id,
+      sellerKey: sellerDashboardKey,
+      network,
+      escrow_vault_address: escrow_vault_address.trim(),
+    });
   } catch (error) {
     console.error("[orders] server error:", error);
     return NextResponse.json(
