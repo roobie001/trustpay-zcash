@@ -99,12 +99,12 @@ RUN npm install --omit=dev
 COPY server.js ./
 
 # Hugging Face Spaces & Railway non-root UID compatibility
-RUN mkdir -p /data/testnet /data/mainnet && chmod -R 777 /data
+RUN mkdir -p /data/zcash/testnet /data/zcash/mainnet && chmod -R 777 /data
 
 ENV NODE_ENV=production
 ENV PORT=7860
 ENV ZINGO_BIN=/usr/local/bin/zingo-cli
-ENV ZINGO_DATA_DIR=/data
+ENV ZCASH_DATA_DIR=/data/zcash
 
 EXPOSE 7860
 

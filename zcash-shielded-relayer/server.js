@@ -7,8 +7,40 @@ import express from "express";
 
 const PORT = Number(process.env.PORT || 7860);
 const ZINGO_BIN = process.env.ZINGO_BIN || "zingo-cli";
-const DATA_DIR = process.env.ZINGO_DATA_DIR || "/data";
 const RELAYER_TOKEN = (process.env.ZCASH_SHIELDED_RELAYER_TOKEN || "").trim();
+
+function isDirWritable(dirPath) {
+  const probeFile = path.join(dirPath, `.write-test-${process.pid}-${Date.now()}`);
+  try {
+    fs.mkdirSync(dirPath, { recursive: true });
+    fs.writeFileSync(probeFile, "ok");
+    fs.unlinkSync(probeFile);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveDataDir() {
+  const preferred = (
+    process.env.ZCASH_DATA_DIR ||
+    process.env.ZINGO_DATA_DIR ||
+    "/data/zcash"
+  ).trim();
+  const fallback = "/tmp/zcash";
+
+  if (isDirWritable(preferred)) {
+    return preferred;
+  }
+  console.warn(
+    `[trustpay-shielded-relayer] ZCASH_DATA_DIR '${preferred}' is not writable; falling back to '${fallback}'`
+  );
+  fs.mkdirSync(fallback, { recursive: true });
+  return fallback;
+}
+
+const DATA_DIR = resolveDataDir();
+console.log(`[trustpay-shielded-relayer] using ZCASH_DATA_DIR: ${DATA_DIR}`);
 
 const DEFAULT_SERVER_LISTS = {
   testnet: [
@@ -83,7 +115,9 @@ const EXPLORER_BASES = {
     ),
 };
 
-const COMMAND_TIMEOUT_MS = Number(process.env.ZINGO_CMD_TIMEOUT_MS || 90_000);
+const COMMAND_TIMEOUT_MS = Number(process.env.ZINGO_CMD_TIMEOUT_MS || 45_000);
+const INITIAL_SYNC_TIMEOUT_MS = Number(process.env.ZINGO_INITIAL_SYNC_TIMEOUT_MS || 900_000);
+const INCREMENTAL_SYNC_TIMEOUT_MS = Number(process.env.ZINGO_INCREMENTAL_SYNC_TIMEOUT_MS || 45_000);
 const SYNC_INTERVAL_MS = Number(process.env.ZINGO_SYNC_INTERVAL_MS || 15_000);
 const ZIP317_FEE_ZATOSHIS = Number(process.env.ZCASH_MINER_FEE_ZATOSHIS || 10_000);
 
@@ -103,14 +137,19 @@ function createEmptyCache(network) {
     network === "testnet"
       ? process.env.ZCASH_TESTNET_VAULT_SEED
       : process.env.ZCASH_MAINNET_VAULT_SEED;
+  const networkDir = path.join(DATA_DIR, network);
   return {
     configured: Boolean(seedEnv && seedEnv.trim()),
+    dataDir: networkDir,
+    walletPersisted: hasPersistedWallet(networkDir),
     initialized: false,
     synced: false,
     isSyncing: false,
     syncStartedAt: null,
     syncStartedMs: 0,
     syncDurationMs: null,
+    syncProgress: null,
+    lastProgressLogMs: 0,
     lastSyncedAt: null,
     lastSyncedMs: 0,
     blockHeight: null,
@@ -245,12 +284,63 @@ function normalizeBatchStdin(stdinCommands) {
   return `${base}\nquit\n`;
 }
 
+function parseSyncProgress(cleanText) {
+  if (!cleanText) return null;
+  const pctMatches = [...cleanText.matchAll(/"percentage_total_blocks_scanned"\s*:\s*([\d.]+)/gi)];
+  const genericPctMatches = [...cleanText.matchAll(/\b(\d{1,3}(?:\.\d+)?)\s*%/g)];
+  const scannedMatches = [...cleanText.matchAll(/"(?:scanned_blocks|synced_blocks)"\s*:\s*(\d+)/gi)];
+  const totalMatches = [...cleanText.matchAll(/"total_blocks"\s*:\s*(\d+)/gi)];
+  const heightMatches = [
+    ...cleanText.matchAll(/"(?:synced_to_height|current_block|height|latest_block_height)"\s*:\s*(\d+)/gi),
+  ];
+
+  const percent =
+    pctMatches.length > 0
+      ? Number(pctMatches[pctMatches.length - 1][1])
+      : genericPctMatches.length > 0
+      ? Number(genericPctMatches[genericPctMatches.length - 1][1])
+      : null;
+  const scannedBlocks =
+    scannedMatches.length > 0 ? Number(scannedMatches[scannedMatches.length - 1][1]) : null;
+  const totalBlocks =
+    totalMatches.length > 0 ? Number(totalMatches[totalMatches.length - 1][1]) : null;
+  const currentBlock =
+    heightMatches.length > 0 ? Number(heightMatches[heightMatches.length - 1][1]) : null;
+
+  if (percent === null && scannedBlocks === null && totalBlocks === null && currentBlock === null) {
+    return null;
+  }
+
+  return {
+    percent: Number.isFinite(percent) ? Number(percent.toFixed(2)) : null,
+    scannedBlocks: Number.isFinite(scannedBlocks) ? scannedBlocks : null,
+    totalBlocks: Number.isFinite(totalBlocks) ? totalBlocks : null,
+    currentBlock: Number.isFinite(currentBlock) && currentBlock > 0 ? currentBlock : null,
+  };
+}
+
 function recordOutputSnippet(network, stdout, stderr) {
   if (!network || !walletCache[network]) return;
-  const combined = [stdout, stderr].filter(Boolean).join("\n");
+  const cache = walletCache[network];
+  const combined = stripAnsiAndControl([stdout, stderr].filter(Boolean).join("\n"));
   const snippet = formatOutputSnippet(combined);
   if (snippet) {
-    walletCache[network].lastOutputSnippet = snippet;
+    cache.lastOutputSnippet = snippet;
+  }
+  const progress = parseSyncProgress(combined);
+  if (progress) {
+    cache.syncProgress = progress;
+    if (progress.currentBlock && (!cache.blockHeight || progress.currentBlock > cache.blockHeight)) {
+      cache.blockHeight = progress.currentBlock;
+    }
+    const now = Date.now();
+    if (now - cache.lastProgressLogMs >= 10_000) {
+      cache.lastProgressLogMs = now;
+      console.log(
+        `[trustpay-shielded-relayer] ${network} sync progress:`,
+        JSON.stringify(progress)
+      );
+    }
   }
 }
 
@@ -363,11 +453,18 @@ async function probeTipHeightFromLightwalletd(network, serverUrl) {
     const out = await runZingoCli(
       ["--chain", network, "--server", serverUrl, "--data-dir", probeDir, "--nosync"],
       {
-        stdinCommands: "info\nheight\nquit\n",
+        stdinCommands: "info\nquit\n",
         timeoutMs: Math.min(20_000, COMMAND_TIMEOUT_MS),
         network,
       }
     );
+    const tipMatch = out.stdout.match(/"latest_block_height"\s*:\s*(\d+)/i);
+    if (tipMatch) {
+      const tipHeight = Number(tipMatch[1]);
+      if (Number.isFinite(tipHeight) && tipHeight > 1000) {
+        return String(Math.max(1, tipHeight - 200));
+      }
+    }
     const parsed = extractJsonPayload(out.stdout);
     const height = parseBlockHeight(parsed, out.stdout);
     if (height && height > 1000) {
@@ -464,7 +561,13 @@ async function ensureWalletInitialized(network) {
 async function execWalletCommand(
   network,
   commandArgs,
-  { nosync = false, waitsync = false, includeSave = false } = {}
+  {
+    nosync = false,
+    waitsync = false,
+    includeSave = false,
+    extraCommands = [],
+    timeoutMs = COMMAND_TIMEOUT_MS,
+  } = {}
 ) {
   const { baseArgs } = await ensureWalletInitialized(network);
   const sessionFlags = [];
@@ -475,18 +578,26 @@ async function execWalletCommand(
   const cmdLine = commandArgs
     .map((a) => (/[\s"\\]/.test(a) ? JSON.stringify(a) : a))
     .join(" ");
-  const batchCommands = `${cmdLine}${includeSave ? "\nsave" : ""}\nquit\n`;
+  const lines = [cmdLine, ...extraCommands.filter(Boolean)];
+  if (includeSave) lines.push("save");
+  const batchCommands = `${lines.join("\n")}\nquit\n`;
 
   try {
-    const res = await runZingoCli(fullArgs, { stdinCommands: batchCommands, network });
+    const res = await runZingoCli(fullArgs, { stdinCommands: batchCommands, timeoutMs, network });
     if (/^\s*(?:unknown|unrecognized)\s+command/im.test(`${res.stdout}\n${res.stderr}`)) {
-      throw new Error(`zingo-cli rejected command '${cmdLine}': ${formatOutputSnippet(res.stdout || res.stderr)}`);
+      throw new Error(
+        `zingo-cli rejected command '${cmdLine}': ${formatOutputSnippet(res.stdout || res.stderr)}`
+      );
     }
     return res;
   } catch (batchErr) {
+    if (/timed out/i.test(batchErr?.message || "")) {
+      throw batchErr;
+    }
     try {
       return await runZingoCli([...fullArgs, ...commandArgs], {
         stdinCommands: includeSave ? "save\nquit\n" : "quit\n",
+        timeoutMs,
         network,
       });
     } catch {
@@ -495,11 +606,23 @@ async function execWalletCommand(
   }
 }
 
-async function syncWallet(network) {
+async function syncWallet(network, { timeoutMs = INCREMENTAL_SYNC_TIMEOUT_MS } = {}) {
   try {
-    await execWalletCommand(network, ["sync", "run"], { waitsync: true, includeSave: true });
-  } catch {
-    await execWalletCommand(network, ["sync"], { waitsync: true, includeSave: true });
+    await execWalletCommand(network, ["sync", "run"], {
+      nosync: true,
+      extraCommands: ["sync poll"],
+      includeSave: true,
+      timeoutMs,
+    });
+  } catch (err) {
+    if (/timed out/i.test(err?.message || "")) {
+      throw err;
+    }
+    await execWalletCommand(network, ["sync"], {
+      waitsync: true,
+      includeSave: true,
+      timeoutMs,
+    });
   }
 }
 
@@ -688,7 +811,7 @@ async function readWalletStateIntoCache(network) {
   }
 }
 
-async function syncWalletWithFallback(network) {
+async function syncWalletWithFallback(network, { timeoutMs = INCREMENTAL_SYNC_TIMEOUT_MS } = {}) {
   const candidates = serverCandidates[network];
   let lastErr = null;
 
@@ -696,7 +819,7 @@ async function syncWalletWithFallback(network) {
     const currentUrl = getNetworkConfig(network).server;
     walletCache[network].lightwalletdUrl = currentUrl;
     try {
-      await syncWallet(network);
+      await syncWallet(network, { timeoutMs });
       return currentUrl;
     } catch (err) {
       lastErr = err;
@@ -718,6 +841,14 @@ async function syncAndRefreshCache(network) {
   const cache = walletCache[network];
   if (!cache.configured) return;
 
+  const cfg = getNetworkConfig(network);
+  const walletExistedBeforeSync = hasPersistedWallet(cfg.dataDir);
+  const syncTimeoutMs = walletExistedBeforeSync
+    ? INCREMENTAL_SYNC_TIMEOUT_MS
+    : INITIAL_SYNC_TIMEOUT_MS;
+
+  cache.dataDir = cfg.dataDir;
+  cache.walletPersisted = walletExistedBeforeSync;
   cache.isSyncing = true;
   cache.syncStartedMs = Date.now();
   cache.syncStartedAt = new Date(cache.syncStartedMs).toISOString();
@@ -725,8 +856,9 @@ async function syncAndRefreshCache(network) {
   try {
     await enqueueNetworkTask(network, async () => {
       await ensureWalletInitialized(network);
-      await syncWalletWithFallback(network);
+      await syncWalletWithFallback(network, { timeoutMs: syncTimeoutMs });
       await readWalletStateIntoCache(network);
+      cache.walletPersisted = hasPersistedWallet(cfg.dataDir);
       cache.synced = true;
       cache.lastSyncedAt = new Date().toISOString();
       cache.lastSyncedMs = Date.now();
@@ -736,6 +868,7 @@ async function syncAndRefreshCache(network) {
     cache.lastError = err instanceof Error ? err.message : String(err);
     console.warn(`[trustpay-shielded-relayer] ${network} background sync warning:`, cache.lastError);
   } finally {
+    cache.walletPersisted = hasPersistedWallet(cfg.dataDir);
     cache.syncDurationMs = cache.syncStartedMs ? Date.now() - cache.syncStartedMs : null;
     cache.isSyncing = false;
     syncScheduled[network] = false;
@@ -845,11 +978,14 @@ function formatNetworkHealth(cache) {
       : cache.syncDurationMs;
   return {
     configured: cache.configured,
+    dataDir: cache.dataDir,
+    walletPersisted: cache.walletPersisted,
     initialized: cache.initialized,
     synced: cache.synced,
     isSyncing: cache.isSyncing,
     syncStartedAt: cache.syncStartedAt,
     syncDurationMs: liveDuration,
+    syncProgress: cache.syncProgress,
     lastSyncedAt: cache.lastSyncedAt,
     blockHeight: cache.blockHeight,
     lightwalletdUrl: cache.lightwalletdUrl,
@@ -880,9 +1016,12 @@ app.get("/health", (_req, res) => {
   res.json({
     ok: true,
     service: "trustpay-zcash-shielded-relayer",
+    dataDir: DATA_DIR,
+    walletPersisted: activeHealth.walletPersisted,
     synced: allSynced,
     syncStartedAt: activeHealth.syncStartedAt,
     syncDurationMs: activeHealth.syncDurationMs,
+    syncProgress: activeHealth.syncProgress,
     lastSyncedAt: latestSyncedAt,
     blockHeight: activeBlockHeight,
     lightwalletdUrl: activeHealth.lightwalletdUrl,
