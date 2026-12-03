@@ -33,8 +33,8 @@ Authorization: Bearer <ZCASH_SHIELDED_RELAYER_TOKEN>
    - `ZCASH_MAINNET_VAULT_SEED` — 24-word mnemonic phrase for Mainnet Escrow Vault *(optional if only running Testnet first)*
    - `ZCASH_MAINNET_VAULT_BIRTHDAY` — Mainnet block height when the vault wallet was created
    - Optional overrides:
-     - `ZCASH_TESTNET_LIGHTWALLETD_URL=https://testnet.lightwalletd.com:9067`
-     - `ZCASH_MAINNET_LIGHTWALLETD_URL=https://mainnet.lightwalletd.com:9067`
+     - `ZCASH_TESTNET_LIGHTWALLETD_URL=https://testnet.zec.rocks:443`
+     - `ZCASH_MAINNET_LIGHTWALLETD_URL=https://zec.rocks:443`
 5. Wait for the Docker build to finish, then copy your Space direct URL (`https://<your-user>-<your-space>.hf.space`) into TrustPay's `.env.local` / Vercel env vars as `ZCASH_SHIELDED_RELAYER_URL`.
 6. Fetch your vault's real Unified Address once deployed:
    ```bash
@@ -57,10 +57,10 @@ docker run -d \
   -e ZCASH_SHIELDED_RELAYER_TOKEN="replace_with_long_random_secret" \
   -e ZCASH_TESTNET_VAULT_SEED="your twenty four word testnet mnemonic phrase here" \
   -e ZCASH_TESTNET_VAULT_BIRTHDAY="3100000" \
-  -e ZCASH_TESTNET_LIGHTWALLETD_URL="https://testnet.lightwalletd.com:9067" \
+  -e ZCASH_TESTNET_LIGHTWALLETD_URL="https://testnet.zec.rocks:443" \
   -e ZCASH_MAINNET_VAULT_SEED="your twenty four word mainnet mnemonic phrase here" \
   -e ZCASH_MAINNET_VAULT_BIRTHDAY="2700000" \
-  -e ZCASH_MAINNET_LIGHTWALLETD_URL="https://mainnet.lightwalletd.com:9067" \
+  -e ZCASH_MAINNET_LIGHTWALLETD_URL="https://zec.rocks:443" \
   trustpay-zcash-relayer
 ```
 

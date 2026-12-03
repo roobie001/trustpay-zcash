@@ -9,9 +9,64 @@ const ZINGO_BIN = process.env.ZINGO_BIN || "zingo-cli";
 const DATA_DIR = process.env.ZINGO_DATA_DIR || "/data";
 const RELAYER_TOKEN = (process.env.ZCASH_SHIELDED_RELAYER_TOKEN || "").trim();
 
-const DEFAULT_SERVERS = {
-  testnet: process.env.ZCASH_TESTNET_LIGHTWALLETD_URL || "https://testnet.lightwalletd.com:9067",
-  mainnet: process.env.ZCASH_MAINNET_LIGHTWALLETD_URL || "https://mainnet.lightwalletd.com:9067",
+const DEFAULT_SERVER_LISTS = {
+  testnet: [
+    "https://testnet.zec.rocks:443",
+    "https://zaino.testnet.unsafe.zec.rocks:443",
+    "https://testnet.lightwalletd.com:9067",
+  ],
+  mainnet: [
+    "https://zec.rocks:443",
+    "https://na.zec.rocks:443",
+    "https://eu.zec.rocks:443",
+    "https://mainnet.lightwalletd.com:9067",
+  ],
+};
+
+function getServerCandidates(network) {
+  const isTestnet = network === "testnet";
+  const envMulti = (
+    isTestnet
+      ? process.env.ZCASH_TESTNET_LIGHTWALLETD_URLS
+      : process.env.ZCASH_MAINNET_LIGHTWALLETD_URLS
+  )
+    ?.split(",")
+    .map((s) => s.trim())
+    .filter(Boolean) || [];
+
+  const envSingle = (
+    isTestnet
+      ? process.env.ZCASH_TESTNET_LIGHTWALLETD_URL
+      : process.env.ZCASH_MAINNET_LIGHTWALLETD_URL
+  )?.trim();
+
+  const legacyDeadDefault = isTestnet
+    ? "https://testnet.lightwalletd.com:9067"
+    : "https://mainnet.lightwalletd.com:9067";
+
+  const ordered = [];
+  for (const url of envMulti) ordered.push(url);
+  if (envSingle && envSingle !== legacyDeadDefault) {
+    ordered.push(envSingle);
+  }
+  for (const url of DEFAULT_SERVER_LISTS[network]) {
+    ordered.push(url);
+  }
+  if (envSingle === legacyDeadDefault) {
+    ordered.push(envSingle);
+  }
+
+  return [...new Set(ordered)];
+}
+
+const serverCandidates = {
+  testnet: getServerCandidates("testnet"),
+  mainnet: getServerCandidates("mainnet"),
+};
+
+const activeServerIndex = {
+  testnet: 0,
+  mainnet: 0,
 };
 
 const EXPLORER_BASES = {
@@ -55,6 +110,7 @@ function createEmptyCache(network) {
     lastSyncedAt: null,
     lastSyncedMs: 0,
     blockHeight: null,
+    lightwalletdUrl: serverCandidates[network][0],
     lastError: null,
     addresses: {
       unifiedAddress: null,
@@ -95,11 +151,9 @@ function getNetworkConfig(network) {
   const birthdayRaw = (
     isTestnet ? process.env.ZCASH_TESTNET_VAULT_BIRTHDAY : process.env.ZCASH_MAINNET_VAULT_BIRTHDAY
   )?.trim();
-  const server = (
-    isTestnet
-      ? process.env.ZCASH_TESTNET_LIGHTWALLETD_URL
-      : process.env.ZCASH_MAINNET_LIGHTWALLETD_URL
-  )?.trim() || DEFAULT_SERVERS[network];
+  const candidates = serverCandidates[network];
+  const idx = activeServerIndex[network] % candidates.length;
+  const server = candidates[idx] || DEFAULT_SERVER_LISTS[network][0];
 
   const dataDir = path.join(DATA_DIR, network);
   const birthday = birthdayRaw && /^\d+$/.test(birthdayRaw) ? birthdayRaw : undefined;
@@ -112,6 +166,23 @@ function getNetworkConfig(network) {
     server,
     dataDir,
   };
+}
+
+function isGrpcTransportError(err) {
+  const msg = err instanceof Error ? err.message : String(err || "");
+  return /failed to create lightclient|transport error|deadline has elapsed|grpc client error|connection refused|timed out|unavailable|tonic|hyper/i.test(
+    msg
+  );
+}
+
+function rotateLightwalletdServer(network) {
+  const candidates = serverCandidates[network];
+  const prevIdx = activeServerIndex[network];
+  const nextIdx = (prevIdx + 1) % candidates.length;
+  activeServerIndex[network] = nextIdx;
+  const nextUrl = candidates[nextIdx];
+  walletCache[network].lightwalletdUrl = nextUrl;
+  return nextUrl;
 }
 
 function validateAddressForNetwork(address, network) {
@@ -255,7 +326,14 @@ async function ensureWalletInitialized(network) {
   const cfg = getNetworkConfig(network);
   fs.mkdirSync(cfg.dataDir, { recursive: true });
 
-  const baseArgs = ["--chain", cfg.chain, "--server", cfg.server, "--data-dir", cfg.dataDir];
+  const buildBaseArgs = (serverUrl) => [
+    "--chain",
+    cfg.chain,
+    "--server",
+    serverUrl,
+    "--data-dir",
+    cfg.dataDir,
+  ];
 
   if (!hasPersistedWallet(cfg.dataDir)) {
     if (!cfg.seed) {
@@ -263,22 +341,54 @@ async function ensureWalletInitialized(network) {
         `Wallet for ${network} is not initialized and ZCASH_${network.toUpperCase()}_VAULT_SEED is missing.`
       );
     }
-    const initArgs = ["--nosync", ...baseArgs];
-    if (cfg.birthday) {
-      initArgs.push("--birthday", cfg.birthday);
+
+    const candidates = serverCandidates[network];
+    let lastErr = null;
+    for (let attempt = 0; attempt < candidates.length; attempt++) {
+      const serverUrl = getNetworkConfig(network).server;
+      walletCache[network].lightwalletdUrl = serverUrl;
+      const attemptBaseArgs = buildBaseArgs(serverUrl);
+      const initArgs = ["--nosync", ...attemptBaseArgs];
+      if (cfg.birthday) {
+        initArgs.push("--birthday", cfg.birthday);
+      }
+      const childEnv = { ...process.env, ZINGO_SEED: cfg.seed };
+      try {
+        await runZingoCli([...initArgs, "addresses"], { env: childEnv });
+        lastErr = null;
+        break;
+      } catch (err1) {
+        try {
+          await runZingoCli(
+            [
+              ...attemptBaseArgs,
+              "--nosync",
+              "--seed",
+              cfg.seed,
+              ...(cfg.birthday ? ["--birthday", cfg.birthday] : []),
+            ],
+            { stdinCommands: "save\nquit\n" }
+          );
+          lastErr = null;
+          break;
+        } catch (err2) {
+          lastErr = err2 || err1;
+          if (!isGrpcTransportError(lastErr) || attempt === candidates.length - 1) {
+            throw lastErr;
+          }
+          const nextUrl = rotateLightwalletdServer(network);
+          console.warn(
+            `[trustpay-shielded-relayer] ${network} init gRPC error on ${serverUrl}; rotating to ${nextUrl}`
+          );
+        }
+      }
     }
-    const childEnv = { ...process.env, ZINGO_SEED: cfg.seed };
-    try {
-      await runZingoCli([...initArgs, "addresses"], { env: childEnv });
-    } catch {
-      await runZingoCli([...baseArgs, "--nosync", "--seed", cfg.seed, ...(cfg.birthday ? ["--birthday", cfg.birthday] : [])], {
-        stdinCommands: "save\nquit\n",
-      });
-    }
+    if (lastErr) throw lastErr;
   }
 
   walletCache[network].initialized = true;
-  return { cfg, baseArgs };
+  const activeCfg = getNetworkConfig(network);
+  return { cfg: activeCfg, baseArgs: buildBaseArgs(activeCfg.server) };
 }
 
 async function execWalletCommand(network, commandArgs, { nosync = false, waitsync = false } = {}) {
@@ -493,6 +603,32 @@ async function readWalletStateIntoCache(network) {
   }
 }
 
+async function syncWalletWithFallback(network) {
+  const candidates = serverCandidates[network];
+  let lastErr = null;
+
+  for (let attempt = 0; attempt < candidates.length; attempt++) {
+    const currentUrl = getNetworkConfig(network).server;
+    walletCache[network].lightwalletdUrl = currentUrl;
+    try {
+      await syncWallet(network);
+      return currentUrl;
+    } catch (err) {
+      lastErr = err;
+      if (!isGrpcTransportError(err) || attempt === candidates.length - 1) {
+        throw err;
+      }
+      const nextUrl = rotateLightwalletdServer(network);
+      console.warn(
+        `[trustpay-shielded-relayer] ${network} gRPC error on ${currentUrl}; rotating to ${nextUrl}:`,
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+  }
+
+  throw lastErr || new Error(`All lightwalletd endpoints failed for ${network}.`);
+}
+
 async function syncAndRefreshCache(network) {
   const cache = walletCache[network];
   if (!cache.configured) return;
@@ -501,7 +637,7 @@ async function syncAndRefreshCache(network) {
   try {
     await enqueueNetworkTask(network, async () => {
       await ensureWalletInitialized(network);
-      await syncWallet(network);
+      await syncWalletWithFallback(network);
       await readWalletStateIntoCache(network);
       cache.synced = true;
       cache.lastSyncedAt = new Date().toISOString();
@@ -627,12 +763,18 @@ app.get("/health", (_req, res) => {
   const activeBlockHeight =
     walletCache.testnet.blockHeight ?? walletCache.mainnet.blockHeight ?? null;
 
+  const activeLightwalletdUrl =
+    walletCache.testnet.configured
+      ? walletCache.testnet.lightwalletdUrl
+      : walletCache.mainnet.lightwalletdUrl;
+
   res.json({
     ok: true,
     service: "trustpay-zcash-shielded-relayer",
     synced: allSynced,
     lastSyncedAt: latestSyncedAt,
     blockHeight: activeBlockHeight,
+    lightwalletdUrl: activeLightwalletdUrl,
     networks: {
       testnet: {
         configured: walletCache.testnet.configured,
@@ -641,6 +783,7 @@ app.get("/health", (_req, res) => {
         isSyncing: walletCache.testnet.isSyncing,
         lastSyncedAt: walletCache.testnet.lastSyncedAt,
         blockHeight: walletCache.testnet.blockHeight,
+        lightwalletdUrl: walletCache.testnet.lightwalletdUrl,
         lastError: walletCache.testnet.lastError,
       },
       mainnet: {
@@ -650,6 +793,7 @@ app.get("/health", (_req, res) => {
         isSyncing: walletCache.mainnet.isSyncing,
         lastSyncedAt: walletCache.mainnet.lastSyncedAt,
         blockHeight: walletCache.mainnet.blockHeight,
+        lightwalletdUrl: walletCache.mainnet.lightwalletdUrl,
         lastError: walletCache.mainnet.lastError,
       },
     },
@@ -826,7 +970,7 @@ async function handleRelease(req, res) {
 
   try {
     const result = await enqueueNetworkTask(network, async () => {
-      await syncWallet(network);
+      await syncWalletWithFallback(network);
       await readWalletStateIntoCache(network);
 
       const balances = walletCache[network].balances;
@@ -836,7 +980,7 @@ async function handleRelease(req, res) {
       if (balances.spendableShieldedZatoshis < payoutZats + ZIP317_FEE_ZATOSHIS) {
         if (spendableTotal >= payoutZats + ZIP317_FEE_ZATOSHIS) {
           await execWalletCommand(network, ["shield", "all"], { waitsync: true });
-          await syncWallet(network);
+          await syncWalletWithFallback(network);
           await readWalletStateIntoCache(network);
         } else {
           throw new Error(
