@@ -3,8 +3,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
 import { mergeOrderMetadata } from "@/lib/storage";
 import {
-  getZcashConfig,
   resolveOrderNetwork,
+  resolveVaultAddressForNetwork,
   validateZcashAddressForNetwork,
   type ZcashNetwork,
 } from "@/lib/zcash-config";
@@ -61,9 +61,9 @@ export async function POST(request: NextRequest) {
     delivery_notes,
   });
 
-  const networkConfig = getZcashConfig(network);
+  const serverVault = await resolveVaultAddressForNetwork(network);
   const escrow_vault_address =
-    networkConfig.vaultAddress ||
+    serverVault ||
     (typeof requestedVaultAddress === "string" && requestedVaultAddress.trim()
       ? requestedVaultAddress.trim()
       : process.env.NEXT_PUBLIC_ZCASH_ESCROW_VAULT_ADDRESS?.trim());

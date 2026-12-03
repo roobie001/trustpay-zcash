@@ -1,0 +1,17 @@
+{
+  "name": "trustpay-zcash-shielded-relayer",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Dockerized Zcash Orchard/Sapling shielded relayer wrapping zingo-cli for TrustPay escrow",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

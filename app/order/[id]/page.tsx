@@ -453,6 +453,10 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
   const payoutExplorerHref = order.release_txid
     ? metadata.payout_explorer_url || explorerTxUrl(order.release_txid, isTestnet)
     : null;
+  const isShieldedPayout =
+    metadata.payout_pool === "shielded" ||
+    (metadata.payout_pool !== "transparent" &&
+      /^(?:u1|utest1|zs1|ztestsapling1)/i.test(order.vendor_address || ""));
 
   // Buyer full delivery address (optional for digital/pickup orders)
   const rawBuyerAddress =
@@ -608,11 +612,19 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
       {/* Released Banner */}
       {released && !isDisputed && (
         <div className="mb-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 rounded-2xl border border-emerald-500/30 bg-emerald-500/10 p-4 sm:p-5 text-xs text-emerald-200 shadow-sm">
-          <div className="flex items-center gap-3.5">
-            <ShieldCheck className="h-5 w-5 shrink-0 text-emerald-400" />
+          <div className="flex items-start gap-3.5">
+            <ShieldCheck className="h-5 w-5 shrink-0 text-emerald-400 mt-0.5" />
             <div>
-              <p className="font-semibold text-emerald-300 text-sm">Escrow Delivered &amp; Funds Released</p>
-              <p className="mt-0.5 text-emerald-200/90 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <p className="font-semibold text-emerald-300 text-sm">Escrow Delivered &amp; Funds Released</p>
+                {isShieldedPayout && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-emerald-400/40 bg-emerald-500/20 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-200">
+                    <Lock className="h-3 w-3" />
+                    Shielded Pool Settlement (Orchard/Sapling)
+                  </span>
+                )}
+              </div>
+              <p className="mt-1 text-emerald-200/90 text-xs">
                 The buyer confirmed delivery. On-chain ZEC payout has been broadcast to the vendor.
               </p>
             </div>
@@ -1090,7 +1102,15 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
             </div>
 
             <div className="flex items-center justify-between border-b border-slate-800/60 pb-2.5">
-              <span className="text-slate-400">Delivered &amp; Released:</span>
+              <div>
+                <span className="text-slate-400">Delivered &amp; Released:</span>
+                {isShieldedPayout && (
+                  <p className="mt-0.5 inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold text-emerald-300 ml-0 sm:ml-2">
+                    <Lock className="h-2.5 w-2.5" />
+                    Shielded Pool Settlement (Orchard/Sapling)
+                  </p>
+                )}
+              </div>
               <div className="text-right">
                 <span className="font-mono text-emerald-400 font-semibold tabular-nums">
                   {metadata.settled_at ? new Date(metadata.settled_at).toLocaleString() : new Date().toLocaleString()}

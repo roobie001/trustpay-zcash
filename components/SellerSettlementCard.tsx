@@ -9,6 +9,7 @@ import {
   Copy,
   ExternalLink,
   Loader2,
+  Lock,
   RefreshCw,
   Wallet,
 } from "lucide-react";
@@ -55,6 +56,10 @@ export function SellerSettlementCard({
       ? false
       : isTestnetZcashAddress(order.escrow_vault_address || order.vendor_address || "");
   const explorerHref = txid ? metadata.payout_explorer_url || explorerTxUrl(txid, isTestnet) : null;
+  const isShieldedSettlement =
+    metadata.payout_pool === "shielded" ||
+    (metadata.payout_pool !== "transparent" &&
+      /^(?:u1|utest1|zs1|ztestsapling1)/i.test(order.vendor_address || ""));
 
   const [testnetSecondsLeft, setTestnetSecondsLeft] = useState<number | null>(() =>
     isTestnet && payoutStatus === "PROCESSING" ? 15 : null
@@ -258,8 +263,16 @@ export function SellerSettlementCard({
         <div className="space-y-4 text-xs">
           <div className="flex items-center gap-3.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4 text-emerald-200">
             <CheckCircle2 className="h-6 w-6 shrink-0 text-emerald-400" />
-            <div>
-              <p className="text-sm font-semibold text-emerald-300">Funds Settled &amp; Verified in Vendor Wallet</p>
+            <div className="flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <p className="text-sm font-semibold text-emerald-300">Funds Settled &amp; Verified in Vendor Wallet</p>
+                {isShieldedSettlement && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-emerald-400/40 bg-emerald-500/20 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-200">
+                    <Lock className="h-3 w-3" />
+                    Shielded Pool Settlement (Orchard/Sapling)
+                  </span>
+                )}
+              </div>
               <p className="mt-0.5 text-xs text-emerald-200/80">
                 Settled on{" "}
                 {settledAt

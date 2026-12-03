@@ -224,10 +224,12 @@ export function CreateEscrowModal({ open, onClose }: Props) {
 
       const networkVaultFallback =
         network === "mainnet"
-          ? process.env.NEXT_PUBLIC_ZCASH_MAINNET_VAULT_ADDRESS ||
+          ? process.env.NEXT_PUBLIC_ZCASH_MAINNET_SHIELDED_VAULT_ADDRESS ||
+            process.env.NEXT_PUBLIC_ZCASH_MAINNET_VAULT_ADDRESS ||
             process.env.NEXT_PUBLIC_ZCASH_ESCROW_VAULT_ADDRESS ||
             seller.payout_address
-          : process.env.NEXT_PUBLIC_ZCASH_TESTNET_VAULT_ADDRESS ||
+          : process.env.NEXT_PUBLIC_ZCASH_TESTNET_SHIELDED_VAULT_ADDRESS ||
+            process.env.NEXT_PUBLIC_ZCASH_TESTNET_VAULT_ADDRESS ||
             process.env.NEXT_PUBLIC_ZCASH_ESCROW_VAULT_ADDRESS ||
             "utest1qx0z2p4lm9xwh3fe6jc0nj6qfmyj5sd5tere2kvvgsgvp8phempuhtykfy4gy3qdkaxak60svsq409dg7auxmmeaqutrg6jgevpew9a3";
 
@@ -518,12 +520,25 @@ export function CreateEscrowModal({ open, onClose }: Props) {
               </label>
 
               {overrideAddress && (
-                <input
-                  value={orderAddress}
-                  onChange={(e) => setOrderAddress(e.target.value)}
-                  className={`${inputClass} font-mono text-xs`}
-                  placeholder="u1... or utest1... address"
-                />
+                <div>
+                  <input
+                    value={orderAddress}
+                    onChange={(e) => setOrderAddress(e.target.value)}
+                    className={`${inputClass} font-mono text-xs`}
+                    placeholder={
+                      network === "testnet"
+                        ? "utest1... (Zingo / Zodl Unified) or ztestsapling1... / tm..."
+                        : "u1... (Zingo / Zodl Unified) or zs1... / t1..."
+                    }
+                  />
+                  <p className="mt-1.5 text-[11px] text-slate-400">
+                    Recommended: paste a Shielded Unified Address (
+                    <span className="font-mono text-amber-400">
+                      {network === "testnet" ? "utest1..." : "u1..."}
+                    </span>
+                    ) from Zingo! or Zodl for private Orchard/Sapling settlement.
+                  </p>
+                </div>
               )}
 
               {/* Total Display */}
@@ -599,9 +614,20 @@ export function CreateEscrowModal({ open, onClose }: Props) {
                 id="payout-address"
                 value={payoutAddress}
                 onChange={(e) => setPayoutAddress(e.target.value)}
-                placeholder="u1... or utest1... address"
+                placeholder={
+                  network === "testnet"
+                    ? "utest1... (Zingo / Zodl Shielded Unified Address)"
+                    : "u1... (Zingo / Zodl Shielded Unified Address)"
+                }
                 className={`${inputClass} font-mono text-xs`}
               />
+              <p className="mt-1.5 text-[11px] text-slate-400 leading-relaxed">
+                Recommended: Use a <span className="font-semibold text-amber-400">Shielded Unified Address</span> (
+                <span className="font-mono text-slate-300">
+                  {network === "testnet" ? "utest1..." : "u1..."}
+                </span>
+                ) from Zingo! or Zodl for private Orchard/Sapling payouts. Sapling and transparent addresses are also supported.
+              </p>
               {payoutAddress && (
                 <p
                   className={`mt-1.5 flex items-center gap-1.5 text-xs ${
@@ -614,7 +640,7 @@ export function CreateEscrowModal({ open, onClose }: Props) {
                     <TriangleAlert className="h-3.5 w-3.5" />
                   )}
                   {isZcashAddress(payoutAddress)
-                    ? "Valid Zcash address format."
+                    ? "Valid Zcash payout address format."
                     : "Address format not recognized."}
                 </p>
               )}

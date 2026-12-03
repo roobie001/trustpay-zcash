@@ -1,6 +1,8 @@
 import {
   extractTransparentAddress,
+  getShieldedRelayerConfig,
   getZcashConfig,
+  isShieldedZcashAddress,
   resolveOrderNetwork,
   zatoshisToZec,
   zecToZatoshis,
@@ -29,6 +31,8 @@ export interface VerifyTxOptions {
   vaultAddress?: string | null;
   expectedAmountZec?: number;
   toleranceZatoshis?: number;
+  orderId?: string;
+  memo?: string;
 }
 
 export function detectNetworkFromVaultAddress(address: string): ZcashNetwork {
@@ -45,10 +49,83 @@ function getDefaultDepositTolerance(): number {
   return Number.isFinite(configured) && configured >= 0 ? Math.floor(configured) : 1000;
 }
 
+async function verifyDepositViaShieldedRelayer(params: {
+  network: ZcashNetwork;
+  expectedAmountZec: number;
+  toleranceZatoshis: number;
+  txid?: string;
+  memo?: string;
+}): Promise<{
+  available: boolean;
+  verified: boolean;
+  txid?: string;
+  receivedZatoshis?: number;
+  confirmations: number;
+  error?: string;
+}> {
+  const relayer = getShieldedRelayerConfig();
+  if (!relayer.url || !relayer.token) {
+    return { available: false, verified: false, confirmations: 0 };
+  }
+
+  try {
+    const res = await fetch(`${relayer.url}/api/verify-deposit`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${relayer.token}`,
+      },
+      body: JSON.stringify({
+        network: params.network,
+        expectedAmountZatoshis: zecToZatoshis(params.expectedAmountZec),
+        toleranceZatoshis: params.toleranceZatoshis,
+        txid: params.txid,
+        memo: params.memo,
+      }),
+      cache: "no-store",
+      signal: AbortSignal.timeout(30000),
+    });
+
+    const data = (await res.json().catch(() => ({}))) as {
+      verified?: boolean;
+      txid?: string;
+      receivedZatoshis?: number;
+      confirmations?: number;
+      error?: string;
+    };
+
+    if (res.ok && data.verified && data.txid) {
+      return {
+        available: true,
+        verified: true,
+        txid: data.txid.toLowerCase(),
+        receivedZatoshis: data.receivedZatoshis,
+        confirmations: data.confirmations ?? 1,
+      };
+    }
+
+    return {
+      available: true,
+      verified: false,
+      txid: data.txid,
+      receivedZatoshis: data.receivedZatoshis,
+      confirmations: data.confirmations ?? 0,
+      error: data.error,
+    };
+  } catch (err) {
+    return {
+      available: true,
+      verified: false,
+      confirmations: 0,
+      error: err instanceof Error ? err.message : "Shielded relayer unreachable.",
+    };
+  }
+}
+
 /**
- * Checks on-chain status of a Zcash transaction hash across real RPC and explorer endpoints,
- * verifying that the transaction actually delivers the expected ZEC amount (in zatoshis)
- * to the Escrow Vault address on the target network.
+ * Checks on-chain status of a Zcash transaction hash across the Shielded Relayer
+ * (for Orchard/Sapling Unified deposits) and real RPC / explorer endpoints, verifying
+ * that the transaction delivers the expected ZEC amount (in zatoshis) to the Escrow Vault.
  */
 export async function verifyOnChainTx(
   rawTxid: string,
@@ -65,7 +142,51 @@ export async function verifyOnChainTx(
     };
   }
 
-  // 1. Check custom shielded/transparent indexer if configured in env
+  const expectedZatoshis =
+    typeof options.expectedAmountZec === "number" && Number.isFinite(options.expectedAmountZec)
+      ? zecToZatoshis(options.expectedAmountZec)
+      : undefined;
+  const tolerance = options.toleranceZatoshis ?? getDefaultDepositTolerance();
+
+  // 1. Check Zingo Shielded Relayer first when configured (handles Orchard/Sapling notes!)
+  if (typeof options.expectedAmountZec === "number") {
+    const relayerResult = await verifyDepositViaShieldedRelayer({
+      network: expectedNetwork,
+      expectedAmountZec: options.expectedAmountZec,
+      toleranceZatoshis: tolerance,
+      txid,
+      memo: options.memo ?? (options.orderId ? `trustpay:${options.orderId}` : undefined),
+    });
+
+    if (relayerResult.available) {
+      if (relayerResult.verified) {
+        return {
+          verified: true,
+          confirmations: relayerResult.confirmations,
+          network: expectedNetwork,
+          receivedZatoshis: relayerResult.receivedZatoshis,
+          expectedZatoshis,
+          source: "shielded-relayer",
+        };
+      }
+      // If vault is shielded-only, relayer is authoritative (transparent RPC cannot decrypt notes)
+      const vaultAddr = options.vaultAddress?.trim() || getZcashConfig(expectedNetwork).vaultAddress || "";
+      const hasTransparentVault = Boolean(resolveTransparentVaultLookup(vaultAddr, expectedNetwork));
+      if (isShieldedZcashAddress(vaultAddr) && !hasTransparentVault && relayerResult.error) {
+        return {
+          verified: false,
+          confirmations: relayerResult.confirmations,
+          network: expectedNetwork,
+          receivedZatoshis: relayerResult.receivedZatoshis,
+          expectedZatoshis,
+          error: relayerResult.error,
+          source: "shielded-relayer",
+        };
+      }
+    }
+  }
+
+  // 2. Check custom shielded/transparent indexer if configured in env
   const indexerUrl = process.env.ZCASH_INDEXER_URL?.trim();
   if (indexerUrl) {
     try {
@@ -82,14 +203,8 @@ export async function verifyOnChainTx(
           confirmations?: number;
           blockHeight?: number;
           amountZatoshis?: number;
-          recipient?: string;
         };
         if (data.verified) {
-          const expectedZatoshis =
-            typeof options.expectedAmountZec === "number"
-              ? zecToZatoshis(options.expectedAmountZec)
-              : undefined;
-          const tolerance = options.toleranceZatoshis ?? getDefaultDepositTolerance();
           if (
             expectedZatoshis !== undefined &&
             typeof data.amountZatoshis === "number" &&
@@ -122,7 +237,7 @@ export async function verifyOnChainTx(
     }
   }
 
-  // 2. If expecting testnet, ensure this txid is not accidentally a mainnet tx
+  // 3. If expecting testnet, ensure this txid is not accidentally a mainnet tx
   if (expectedNetwork === "testnet") {
     const mainnetTx = await fetchTransactionDetails(txid, "mainnet").catch(() => null);
     if (mainnetTx) {
@@ -136,7 +251,7 @@ export async function verifyOnChainTx(
     }
   }
 
-  // 3. Query real RPC / explorer details on expectedNetwork
+  // 4. Query real RPC / explorer details on expectedNetwork
   const tx = await fetchTransactionDetails(txid, expectedNetwork);
   if (!tx) {
     return {
@@ -147,13 +262,7 @@ export async function verifyOnChainTx(
     };
   }
 
-  // 4. Verify output arrives at the Escrow Vault address for the expected zatoshi amount
-  const expectedZatoshis =
-    typeof options.expectedAmountZec === "number" && Number.isFinite(options.expectedAmountZec)
-      ? zecToZatoshis(options.expectedAmountZec)
-      : undefined;
-  const tolerance = options.toleranceZatoshis ?? getDefaultDepositTolerance();
-
+  // 5. Verify transparent outputs when vault has a transparent receiver
   const targetVault = resolveTransparentVaultLookup(options.vaultAddress, expectedNetwork);
   const rawVault = options.vaultAddress?.trim() || getZcashConfig(expectedNetwork).vaultAddress;
 
@@ -185,7 +294,7 @@ export async function verifyOnChainTx(
         network: expectedNetwork,
         receivedZatoshis: 0,
         expectedZatoshis,
-        error: `Transaction ${txid.slice(0, 10)}… does not send any funds to the Escrow Vault address (${targetVault}).`,
+        error: `Transaction ${txid.slice(0, 10)}… does not send transparent funds to ${targetVault}. If you paid a shielded receiver, ensure ZCASH_SHIELDED_RELAYER_URL is configured.`,
         source: tx.source,
       };
     }
@@ -225,8 +334,60 @@ export async function verifyOnChainTx(
 }
 
 /**
- * Checks for incoming unspent UTXOs arriving at the transparent Escrow Vault address
- * matching the expected ZEC amount (used by live polling on /pay/[id]).
+ * Polls the Shielded Relayer (zingo-cli) for incoming shielded deposits matching
+ * the order memo (`trustpay:<orderId>`) or exact amount.
+ */
+export async function scanShieldedRelayerForOrder(
+  orderId: string,
+  expectedAmountZec: number,
+  network: ZcashNetwork,
+  claimedTxids: Set<string>
+): Promise<{ found: boolean; txid?: string; confirmations?: number; receivedZatoshis?: number }> {
+  const tolerance = getDefaultDepositTolerance();
+
+  // First try memo-matched scan (`trustpay:<orderId>`)
+  const memoMatch = await verifyDepositViaShieldedRelayer({
+    network,
+    expectedAmountZec,
+    toleranceZatoshis: tolerance,
+    memo: `trustpay:${orderId}`,
+  });
+
+  if (memoMatch.verified && memoMatch.txid && !claimedTxids.has(memoMatch.txid.toLowerCase())) {
+    return {
+      found: true,
+      txid: memoMatch.txid.toLowerCase(),
+      confirmations: memoMatch.confirmations,
+      receivedZatoshis: memoMatch.receivedZatoshis,
+    };
+  }
+
+  // Fallback: amount-matched scan (for wallets that didn't attach the ZIP-321 memo)
+  if (memoMatch.available) {
+    const amountMatch = await verifyDepositViaShieldedRelayer({
+      network,
+      expectedAmountZec,
+      toleranceZatoshis: tolerance,
+    });
+    if (
+      amountMatch.verified &&
+      amountMatch.txid &&
+      !claimedTxids.has(amountMatch.txid.toLowerCase())
+    ) {
+      return {
+        found: true,
+        txid: amountMatch.txid.toLowerCase(),
+        confirmations: amountMatch.confirmations,
+        receivedZatoshis: amountMatch.receivedZatoshis,
+      };
+    }
+  }
+
+  return { found: false };
+}
+
+/**
+ * Checks for incoming unspent UTXOs arriving at a transparent Escrow Vault address.
  */
 export async function findDepositUtxoForOrder(
   vaultAddress: string | null | undefined,
@@ -244,7 +405,6 @@ export async function findDepositUtxoForOrder(
 
   try {
     const utxos = await fetchSpendableUtxos(targetVault, network);
-    // Prefer confirmed UTXOs whose amount closely matches the exact order total
     const candidates = utxos
       .filter((u) => !claimedTxids.has(u.txid.toLowerCase()))
       .filter(

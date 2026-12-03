@@ -57,6 +57,7 @@ export interface OrderMetadata {
   payout_error?: string;
   payout_txid?: string;
   payout_explorer_url?: string;
+  payout_pool?: "shielded" | "transparent";
   payout_lock_at?: string;
   dispatched_at?: string;
 }

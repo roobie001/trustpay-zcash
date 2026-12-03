@@ -147,6 +147,7 @@ export async function POST(
       payout_lock_at: undefined,
       payout_txid: payoutResult.txid,
       payout_explorer_url: payoutResult.explorerUrl,
+      payout_pool: payoutResult.pool,
       network,
     });
 
@@ -198,6 +199,7 @@ export async function POST(
       payoutTxid: payoutResult.txid,
       explorerUrl: payoutResult.explorerUrl,
       network,
+      pool: payoutResult.pool,
       feeZatoshis: payoutResult.feeZatoshis,
       changeZatoshis: payoutResult.changeZatoshis,
       settledAt: nowIso,

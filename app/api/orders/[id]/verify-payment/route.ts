@@ -4,6 +4,7 @@ import { resolveOrderNetwork } from "@/lib/zcash-config";
 import {
   findDepositUtxoForOrder,
   isValidZcashTxid,
+  scanShieldedRelayerForOrder,
   scanViewingKeyForOrder,
   verifyOnChainTx,
 } from "@/lib/zcash-verifier";
@@ -94,6 +95,42 @@ export async function GET(_request: NextRequest, { params }: RouteContext) {
     if (row.fund_txid) claimedTxids.add(String(row.fund_txid).toLowerCase());
   }
 
+  // 2. Check Shielded Relayer (zingo-cli Orchard/Sapling incoming notes)
+  const shieldedMatch = await scanShieldedRelayerForOrder(
+    order.id,
+    totalAmount,
+    network,
+    claimedTxids
+  );
+
+  if (shieldedMatch.found && shieldedMatch.txid) {
+    const now = new Date().toISOString();
+    const { error: updateError } = await admin
+      .from("escrow_orders")
+      .update({
+        status: "HELD_IN_ESCROW",
+        deposit_txid: shieldedMatch.txid,
+        fund_txid: shieldedMatch.txid,
+        funded_at: now,
+        paid_at: now,
+        confirmations: shieldedMatch.confirmations ?? 1,
+      })
+      .eq("id", id)
+      .eq("status", "PENDING_PAYMENT");
+
+    if (!updateError) {
+      return NextResponse.json({
+        success: true,
+        verified: true,
+        status: "HELD_IN_ESCROW",
+        txid: shieldedMatch.txid,
+        confirmations: shieldedMatch.confirmations ?? 1,
+        network,
+      });
+    }
+  }
+
+  // 3. Check transparent UTXOs arriving at the Escrow Vault address (anti-replay protected)
   const utxoMatch = await findDepositUtxoForOrder(
     order.escrow_vault_address,
     totalAmount,
@@ -214,6 +251,7 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
   const network = resolveOrderNetwork(order);
   const totalAmount = Number(order.amount) + Number(order.delivery_fee || 0);
   const verifyResult = await verifyOnChainTx(txid, network, {
+    orderId: order.id,
     vaultAddress: order.escrow_vault_address,
     expectedAmountZec: totalAmount,
   });

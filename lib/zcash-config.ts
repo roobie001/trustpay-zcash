@@ -16,9 +16,30 @@ export interface ZcashNetworkConfig {
   rpcApiKey: string | null;
   rpcApiKeyHeader: string | null;
   blockchairApiKey: string | null;
+  shieldedRelayerUrl: string | null;
+  shieldedRelayerToken: string | null;
   utxoNetwork: typeof utxoLib.networks.zcash | typeof utxoLib.networks.zcashTest;
   ecpairNetwork: typeof utxoLib.networks.bitcoin | typeof utxoLib.networks.testnet;
   explorerBaseUrl: string;
+}
+
+export interface ShieldedRelayerConfig {
+  url: string | null;
+  token: string | null;
+}
+
+export function getShieldedRelayerConfig(): ShieldedRelayerConfig {
+  const rawUrl = process.env.ZCASH_SHIELDED_RELAYER_URL?.trim() || null;
+  const token = process.env.ZCASH_SHIELDED_RELAYER_TOKEN?.trim() || null;
+  return {
+    url: rawUrl ? rawUrl.replace(/\/$/, "") : null,
+    token,
+  };
+}
+
+export function isShieldedZcashAddress(address: string): boolean {
+  if (typeof address !== "string") return false;
+  return /^(?:u1|utest1|zs1|ztestsapling1)[a-z0-9]{20,}$/i.test(address.trim());
 }
 
 const require = createRequire(import.meta.url);
@@ -86,6 +107,15 @@ export function resolveOrderNetwork(input: {
 }
 
 function pickVaultAddressForNetwork(network: ZcashNetwork): string | null {
+  const shieldedSpecific =
+    network === "testnet"
+      ? process.env.ZCASH_TESTNET_SHIELDED_VAULT_ADDRESS?.trim() ||
+        process.env.NEXT_PUBLIC_ZCASH_TESTNET_SHIELDED_VAULT_ADDRESS?.trim()
+      : process.env.ZCASH_MAINNET_SHIELDED_VAULT_ADDRESS?.trim() ||
+        process.env.NEXT_PUBLIC_ZCASH_MAINNET_SHIELDED_VAULT_ADDRESS?.trim();
+
+  if (shieldedSpecific) return shieldedSpecific;
+
   const networkSpecific =
     network === "testnet"
       ? process.env.ZCASH_TESTNET_VAULT_ADDRESS?.trim() ||
@@ -105,7 +135,54 @@ function pickVaultAddressForNetwork(network: ZcashNetwork): string | null {
   return null;
 }
 
+const relayerVaultCache: Partial<Record<ZcashNetwork, { address: string; expiresAt: number }>> = {};
+
+/**
+ * Resolves the authoritative Escrow Vault address for `network` — preferring
+ * configured env vars and falling back to live `GET /api/vault-info` on the
+ * Shielded Relayer when `ZCASH_SHIELDED_RELAYER_URL` is configured.
+ */
+export async function resolveVaultAddressForNetwork(
+  network: ZcashNetwork
+): Promise<string | null> {
+  const configured = pickVaultAddressForNetwork(network);
+  if (configured) return configured;
+
+  const cached = relayerVaultCache[network];
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.address;
+  }
+
+  const relayer = getShieldedRelayerConfig();
+  if (!relayer.url || !relayer.token) return null;
+
+  try {
+    const res = await fetch(`${relayer.url}/api/vault-info?network=${network}`, {
+      headers: {
+        Authorization: `Bearer ${relayer.token}`,
+        Accept: "application/json",
+      },
+      cache: "no-store",
+      signal: AbortSignal.timeout(12000),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      unifiedAddress?: string | null;
+      saplingAddress?: string | null;
+      transparentAddress?: string | null;
+    };
+    const addr = data.unifiedAddress || data.saplingAddress || data.transparentAddress || null;
+    if (addr) {
+      relayerVaultCache[network] = { address: addr, expiresAt: Date.now() + 5 * 60_000 };
+    }
+    return addr;
+  } catch {
+    return null;
+  }
+}
+
 export function getZcashConfig(network: ZcashNetwork): ZcashNetworkConfig {
+  const relayer = getShieldedRelayerConfig();
   if (network === "testnet") {
     return {
       network: "testnet",
@@ -121,6 +198,8 @@ export function getZcashConfig(network: ZcashNetwork): ZcashNetworkConfig {
         process.env.ZCASH_RPC_API_KEY_HEADER?.trim() ||
         null,
       blockchairApiKey: null,
+      shieldedRelayerUrl: relayer.url,
+      shieldedRelayerToken: relayer.token,
       utxoNetwork: utxoLib.networks.zcashTest,
       ecpairNetwork: utxoLib.networks.testnet,
       explorerBaseUrl:
@@ -149,6 +228,8 @@ export function getZcashConfig(network: ZcashNetwork): ZcashNetworkConfig {
       process.env.ZCASH_RPC_API_KEY_HEADER?.trim() ||
       null,
     blockchairApiKey: process.env.ZCASH_BLOCKCHAIR_API_KEY?.trim() || null,
+    shieldedRelayerUrl: relayer.url,
+    shieldedRelayerToken: relayer.token,
     utxoNetwork: utxoLib.networks.zcash,
     ecpairNetwork: utxoLib.networks.bitcoin,
     explorerBaseUrl: mainnetExplorer,

@@ -3,9 +3,12 @@ import {
   buildExplorerTxUrl,
   DUST_THRESHOLD_ZATOSHIS,
   extractTransparentAddress,
+  getShieldedRelayerConfig,
   getZcashConfig,
+  isShieldedZcashAddress,
   loadVaultKeyPair,
   STANDARD_MINER_FEE_ZATOSHIS,
+  validateZcashAddressForNetwork,
   zatoshisToZec,
   zecToZatoshis,
   type ZcashNetwork,
@@ -31,6 +34,7 @@ export interface ExecuteVaultPayoutResult {
   txid: string;
   explorerUrl: string;
   network: ZcashNetwork;
+  pool: "shielded" | "transparent";
   feeZatoshis: number;
   changeZatoshis: number;
   payoutZatoshis: number;
@@ -55,7 +59,7 @@ function computeZip317Fee(inputCount: number, outputCount: number): number {
 }
 
 /**
- * Selects spendable UTXOs covering `payoutZatoshis` plus ZIP-317 miner fees.
+ * Selects spendable transparent UTXOs covering `payoutZatoshis` plus ZIP-317 miner fees.
  */
 function selectUtxosForPayout(
   utxos: ZcashUtxo[],
@@ -72,9 +76,7 @@ function selectUtxosForPayout(
     ? utxos.filter((u) => u.satoshis > 0)
     : confirmed;
 
-  // Sort smallest-sufficient or largest-first to keep input count & ZIP-317 fees low
   const sorted = [...pool].sort((a, b) => b.satoshis - a.satoshis);
-
   const selected: ZcashUtxo[] = [];
   let totalInput = 0;
 
@@ -94,7 +96,6 @@ function selectUtxosForPayout(
       };
     }
 
-    // Check if total fits cleanly with 1 output (absorbing sub-dust change into miner fee)
     const feeSingleOutput = computeZip317Fee(selected.length, 1);
     if (totalInput >= payoutZatoshis + feeSingleOutput) {
       const leftover = totalInput - payoutZatoshis;
@@ -112,7 +113,11 @@ function selectUtxosForPayout(
     .filter((u) => u.confirmations === 0 && u.satoshis > 0)
     .reduce((sum, u) => sum + u.satoshis, 0);
 
-  if (!allowUnconfirmed && totalUnconfirmed > 0 && totalConfirmed + totalUnconfirmed >= payoutZatoshis + STANDARD_MINER_FEE_ZATOSHIS) {
+  if (
+    !allowUnconfirmed &&
+    totalUnconfirmed > 0 &&
+    totalConfirmed + totalUnconfirmed >= payoutZatoshis + STANDARD_MINER_FEE_ZATOSHIS
+  ) {
     throw new Error(
       `Vault deposit (${zatoshisToZec(totalUnconfirmed)} ZEC) is currently in the mempool with 0 confirmations. Wait ~75 seconds for 1 block confirmation before releasing funds.`
     );
@@ -123,9 +128,6 @@ function selectUtxosForPayout(
   );
 }
 
-/**
- * Resolves the target Zcash transaction version enum for `@bitgo/utxo-lib`.
- */
 function resolveZcashVersionEnum(network: ZcashNetwork): number {
   const versionEnv = process.env.ZCASH_TX_VERSION?.trim();
   if (versionEnv === "4") {
@@ -139,8 +141,10 @@ function resolveZcashVersionEnum(network: ZcashNetwork): number {
 }
 
 /**
- * Builds, signs, and broadcasts a real Zcash transparent vault disbursement transaction
- * from `ZCASH_<NETWORK>_VAULT_ADDRESS` to the seller's wallet address.
+ * Executes an end-to-end shielded Orchard/Sapling (or transparent) payout through
+ * the Dockerized `zingo-cli` Shielded Relayer when `ZCASH_SHIELDED_RELAYER_URL` is configured,
+ * falling back cleanly to transparent `@bitgo/utxo-lib` settlement only for transparent receivers
+ * when no Shielded Relayer is set.
  */
 export async function executeVaultPayout(
   input: ExecuteVaultPayoutInput
@@ -154,53 +158,117 @@ export async function executeVaultPayout(
 
   const payoutZatoshis = zecToZatoshis(payoutAmountZec);
   if (payoutZatoshis <= DUST_THRESHOLD_ZATOSHIS) {
-    throw new Error("Order payout amount is below Zcash transparent dust threshold.");
+    throw new Error("Order payout amount is below Zcash minimum output threshold.");
   }
 
-  // 1. Resolve recipient transparent address (supports t1/t3/tm/t2 and ZIP-316 Unified Addresses)
-  const recipientExtracted = extractTransparentAddress(recipientAddress, network);
-  if (!recipientExtracted.transparentAddress) {
-    // Allow optional external shielded relayer only if explicitly configured to an external service
-    const configuredRelayerUrl = process.env.ZCASH_RELAYER_URL?.trim();
-    if (configuredRelayerUrl && !/localhost|127\.0\.0\.1|\/api\/relayer/i.test(configuredRelayerUrl)) {
-      const res = await fetch(`${configuredRelayerUrl.replace(/\/$/, "")}/payout`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          orderId,
-          network,
-          vendorAddress: recipientAddress,
-          amount: payoutAmountZec,
-        }),
-        signal: AbortSignal.timeout(15000),
-      });
-      const json = (await res.json().catch(() => ({}))) as { txid?: string; error?: string };
-      if (!res.ok || !json.txid) {
-        throw new Error(json.error || `Shielded relayer payout failed (HTTP ${res.status}).`);
-      }
-      return {
-        txid: json.txid.toLowerCase(),
-        explorerUrl: buildExplorerTxUrl(json.txid, network),
-        network,
-        feeZatoshis: STANDARD_MINER_FEE_ZATOSHIS,
-        changeZatoshis: 0,
-        payoutZatoshis,
-        inputCount: 1,
-        provider: "external-relayer",
-      };
+  const trimmedRecipient = recipientAddress.trim();
+  const addrValidation = validateZcashAddressForNetwork(trimmedRecipient, network);
+  if (!addrValidation.valid) {
+    throw new Error(addrValidation.error || `Invalid Zcash ${network} recipient address.`);
+  }
+
+  // 1. Primary Production Path: Dockerized zingo-cli Shielded Relayer (Orchard/Sapling/Unified/Transparent)
+  const relayer = getShieldedRelayerConfig();
+  if (relayer.url) {
+    if (!relayer.token) {
+      throw new Error(
+        "ZCASH_SHIELDED_RELAYER_URL is configured, but ZCASH_SHIELDED_RELAYER_TOKEN is missing."
+      );
     }
 
+    const res = await fetch(`${relayer.url}/api/release`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${relayer.token}`,
+      },
+      body: JSON.stringify({
+        network,
+        orderId,
+        toAddress: trimmedRecipient,
+        amountZatoshis: payoutZatoshis,
+        memo: isShieldedZcashAddress(trimmedRecipient)
+          ? `TrustPay Escrow Payout (${orderId})`
+          : undefined,
+      }),
+      cache: "no-store",
+      signal: AbortSignal.timeout(180_000),
+    });
+
+    const data = (await res.json().catch(() => ({}))) as {
+      success?: boolean;
+      txid?: string;
+      explorerUrl?: string;
+      shielded?: boolean;
+      error?: string;
+    };
+
+    if (!res.ok || !data.success || !data.txid) {
+      throw new Error(
+        data.error || `Shielded relayer payout failed with HTTP ${res.status}.`
+      );
+    }
+
+    const txid = data.txid.trim().toLowerCase();
+    return {
+      txid,
+      explorerUrl: data.explorerUrl || buildExplorerTxUrl(txid, network),
+      network,
+      pool: data.shielded === false ? "transparent" : "shielded",
+      feeZatoshis: STANDARD_MINER_FEE_ZATOSHIS,
+      changeZatoshis: 0,
+      payoutZatoshis,
+      inputCount: 1,
+      provider: "zingo-shielded-relayer",
+    };
+  }
+
+  // 2. Legacy External Relayer Fallback (if configured to an external URL)
+  const legacyRelayerUrl = process.env.ZCASH_RELAYER_URL?.trim();
+  if (
+    legacyRelayerUrl &&
+    !/localhost|127\.0\.0\.1|\/api\/relayer/i.test(legacyRelayerUrl)
+  ) {
+    const res = await fetch(`${legacyRelayerUrl.replace(/\/$/, "")}/payout`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        orderId,
+        network,
+        vendorAddress: trimmedRecipient,
+        amount: payoutAmountZec,
+      }),
+      signal: AbortSignal.timeout(30_000),
+    });
+    const json = (await res.json().catch(() => ({}))) as { txid?: string; error?: string };
+    if (!res.ok || !json.txid) {
+      throw new Error(json.error || `External relayer payout failed (HTTP ${res.status}).`);
+    }
+    const txid = json.txid.toLowerCase();
+    return {
+      txid,
+      explorerUrl: buildExplorerTxUrl(txid, network),
+      network,
+      pool: isShieldedZcashAddress(trimmedRecipient) ? "shielded" : "transparent",
+      feeZatoshis: STANDARD_MINER_FEE_ZATOSHIS,
+      changeZatoshis: 0,
+      payoutZatoshis,
+      inputCount: 1,
+      provider: "external-relayer",
+    };
+  }
+
+  // 3. Transparent-Only Fallback (only when ZCASH_SHIELDED_RELAYER_URL is unset)
+  const recipientExtracted = extractTransparentAddress(trimmedRecipient, network);
+  if (!recipientExtracted.transparentAddress) {
     throw new Error(
-      `Seller payout address (${recipientAddress.slice(0, 12)}…) has no transparent receiver. Automated on-chain vault disbursement requires a ${
-        network === "testnet" ? "tm.../t2... or Unified Address with transparent receiver (utest1...)" : "t1.../t3... or Unified Address with transparent receiver (u1...)"
-      }.`
+      `Shielded Zcash payout requires ZCASH_SHIELDED_RELAYER_URL and ZCASH_SHIELDED_RELAYER_TOKEN to be configured in your environment variables.`
     );
   }
 
-  // 2. Load Escrow Vault WIF & validate vault address
   if (!config.vaultWif) {
     throw new Error(
-      `Server vault signing key is not configured. Set ZCASH_${network.toUpperCase()}_VAULT_WIF in .env.local.`
+      `Automated payout requires ZCASH_SHIELDED_RELAYER_URL (for shielded zingo-cli payouts) or ZCASH_${network.toUpperCase()}_VAULT_WIF (for transparent payouts).`
     );
   }
 
@@ -208,11 +276,9 @@ export async function executeVaultPayout(
   const { keyPair, derivedAddress: vaultTransparentAddress, scriptPubKey: vaultScriptPubKey } =
     loadVaultKeyPair(config.vaultWif, network, expectedVault);
 
-  // 3. Fetch spendable UTXOs for the vault address and select inputs
   const utxos = await fetchSpendableUtxos(vaultTransparentAddress, network);
   const { selected, feeZatoshis, changeZatoshis } = selectUtxosForPayout(utxos, payoutZatoshis);
 
-  // 4. Query chain metadata (block height + active consensus branch id)
   const chainMeta = await getChainMetadata(network);
   const branchOverrideHex = process.env.ZCASH_CONSENSUS_BRANCH_ID?.trim();
   const branchOverride =
@@ -220,7 +286,6 @@ export async function executeVaultPayout(
       ? Number.parseInt(branchOverrideHex.replace(/^0x/i, ""), 16)
       : undefined;
 
-  // 5. Build & sign Zcash v5 (ZIP-225 / ZIP-244) transaction via @bitgo/utxo-lib ZcashPsbt
   const psbt = ZcashPsbt.createPsbt({ network: config.utxoNetwork });
   psbt.setDefaultsForVersion(config.utxoNetwork, resolveZcashVersionEnum(network));
 
@@ -244,7 +309,6 @@ export async function executeVaultPayout(
     });
   }
 
-  // Output 1: Seller Payout
   const recipientScript = utxoLib.address.toOutputScript(
     recipientExtracted.transparentAddress,
     config.utxoNetwork
@@ -254,7 +318,6 @@ export async function executeVaultPayout(
     value: BigInt(payoutZatoshis),
   });
 
-  // Output 2: Return Change to Escrow Vault (if above dust threshold)
   if (changeZatoshis > DUST_THRESHOLD_ZATOSHIS) {
     psbt.addOutput({
       script: vaultScriptPubKey,
@@ -271,7 +334,6 @@ export async function executeVaultPayout(
   const rawHex = tx.toHex();
   const builtTxid = tx.getId().toLowerCase();
 
-  // 6. Broadcast signed transaction to the Zcash network
   const broadcast = await broadcastRawTransaction(rawHex, network);
   const finalTxid = broadcast.txid || builtTxid;
 
@@ -279,6 +341,7 @@ export async function executeVaultPayout(
     txid: finalTxid,
     explorerUrl: buildExplorerTxUrl(finalTxid, network),
     network,
+    pool: "transparent",
     feeZatoshis,
     changeZatoshis,
     payoutZatoshis,
