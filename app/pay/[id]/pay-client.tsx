@@ -129,21 +129,30 @@ export function PayClient({ initialOrder }: PayClientProps) {
     };
   }, [order.id]);
 
-  // Auto-detection polling against verify-payment every 8s when awaiting deposit outside modal
+  // Auto-detection polling against verify-payment every 8s continuously while awaiting deposit outside modal
   useEffect(() => {
-    if (order.status !== "PENDING_PAYMENT" || checkoutOpen) return;
+    const statusStr = String(order.status);
+    const awaitingDeposit = statusStr === "PENDING_PAYMENT" || statusStr === "AWAITING_PAYMENT";
+    if (!awaitingDeposit || checkoutOpen) return;
     let active = true;
+    let inFlight = false;
 
     async function pollVerifyDeposit() {
+      if (inFlight || !active) return;
+      inFlight = true;
       try {
-        const res = await fetch(`/api/orders/${encodeURIComponent(order.id)}/verify-payment`, {
-          cache: "no-store",
-          headers: { "Cache-Control": "no-cache" },
-        });
+        const res = await fetch(
+          `/api/orders/${encodeURIComponent(order.id)}/verify-payment?ts=${Date.now()}`,
+          {
+            cache: "no-store",
+            headers: { "Cache-Control": "no-cache" },
+          }
+        );
         const data = (await res.json().catch(() => ({}))) as {
           verified?: boolean;
           txid?: string;
           status?: EscrowOrder["status"] | "syncing";
+          syncing?: boolean;
         };
         if (active && data.verified && data.txid) {
           setTxid(data.txid);
@@ -157,10 +166,13 @@ export function PayClient({ initialOrder }: PayClientProps) {
           }));
         }
       } catch {
-        // Retry on next 8s tick
+        // Continue polling every 8s on syncing or transient errors
+      } finally {
+        inFlight = false;
       }
     }
 
+    void pollVerifyDeposit();
     const interval = window.setInterval(() => {
       void pollVerifyDeposit();
     }, 8000);

@@ -485,7 +485,45 @@ async function probeTipHeightFromLightwalletd(network, serverUrl) {
   }
 }
 
-async function ensureWalletInitialized(network) {
+function getBirthdayMarkerPath(dataDir) {
+  return path.join(dataDir, ".wallet-birthday");
+}
+
+function readRecordedBirthday(dataDir) {
+  try {
+    const val = fs.readFileSync(getBirthdayMarkerPath(dataDir), "utf8").trim();
+    return /^\d+$/.test(val) ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeRecordedBirthday(dataDir, birthday) {
+  if (!birthday || !/^\d+$/.test(String(birthday))) return;
+  try {
+    fs.writeFileSync(getBirthdayMarkerPath(dataDir), String(birthday), "utf8");
+  } catch {
+    // Non-fatal marker write error
+  }
+}
+
+function clearPersistedWalletFiles(dataDir) {
+  try {
+    if (!fs.existsSync(dataDir)) return;
+    for (const name of fs.readdirSync(dataDir)) {
+      if (/wallet\.dat/i.test(name) || name === ".wallet-birthday") {
+        fs.rmSync(path.join(dataDir, name), { force: true });
+      }
+    }
+  } catch {
+    // Ignore cleanup errors
+  }
+}
+
+async function ensureWalletInitialized(
+  network,
+  { overrideBirthday = null, forceRecreate = false } = {}
+) {
   const cfg = getNetworkConfig(network);
   fs.mkdirSync(cfg.dataDir, { recursive: true });
 
@@ -497,6 +535,33 @@ async function ensureWalletInitialized(network) {
     "--data-dir",
     cfg.dataDir,
   ];
+
+  const desiredBirthday =
+    overrideBirthday && /^\d+$/.test(String(overrideBirthday))
+      ? String(overrideBirthday)
+      : cfg.birthday || null;
+
+  if (hasPersistedWallet(cfg.dataDir)) {
+    const recordedBirthday = readRecordedBirthday(cfg.dataDir);
+    const shouldReinitFromEarlierBirthday =
+      forceRecreate ||
+      Boolean(
+        desiredBirthday &&
+          cfg.seed &&
+          (!recordedBirthday || Number(recordedBirthday) > Number(desiredBirthday))
+      );
+
+    if (shouldReinitFromEarlierBirthday) {
+      console.warn(
+        `[trustpay-shielded-relayer] ${network} re-initializing wallet from birthday ${
+          desiredBirthday || "default"
+        } (previous marker: ${recordedBirthday || "unset"})`
+      );
+      clearPersistedWalletFiles(cfg.dataDir);
+      walletCache[network].synced = false;
+      walletCache[network].initialized = false;
+    }
+  }
 
   if (!hasPersistedWallet(cfg.dataDir)) {
     if (!cfg.seed) {
@@ -514,9 +579,9 @@ async function ensureWalletInitialized(network) {
       const childEnv = { ...process.env, ZINGO_SEED: cfg.seed };
 
       try {
-        // Preserve explicitly configured ZCASH_*_VAULT_BIRTHDAY verbatim; only query tip if unset
+        // Honor overrideBirthday or explicitly configured ZCASH_*_VAULT_BIRTHDAY verbatim; only query tip if unset
         const initialBirthday =
-          cfg.birthday || (await probeTipHeightFromLightwalletd(network, serverUrl));
+          desiredBirthday || (await probeTipHeightFromLightwalletd(network, serverUrl));
         const birthdayArgs = initialBirthday ? ["--birthday", initialBirthday] : [];
 
         try {
@@ -525,6 +590,7 @@ async function ensureWalletInitialized(network) {
             stdinCommands: "addresses\nsave\nquit\n",
             network,
           });
+          if (initialBirthday) writeRecordedBirthday(cfg.dataDir, initialBirthday);
           lastErr = null;
           break;
         } catch (err1) {
@@ -533,6 +599,7 @@ async function ensureWalletInitialized(network) {
               [...attemptBaseArgs, "--nosync", "--seed", cfg.seed, ...birthdayArgs],
               { stdinCommands: "save\nquit\n", network }
             );
+            if (initialBirthday) writeRecordedBirthday(cfg.dataDir, initialBirthday);
             lastErr = null;
             break;
           } catch (err2) {
@@ -554,6 +621,7 @@ async function ensureWalletInitialized(network) {
   }
 
   walletCache[network].initialized = true;
+  walletCache[network].walletPersisted = hasPersistedWallet(cfg.dataDir);
   const activeCfg = getNetworkConfig(network);
   return { cfg: activeCfg, baseArgs: buildBaseArgs(activeCfg.server) };
 }
@@ -739,16 +807,152 @@ function extractTxidFromOutput(rawStdout, parsedJson) {
   return match ? match[1].toLowerCase() : null;
 }
 
-function normalizeTransactions(parsed) {
+function reverseHexBytes(txid) {
+  if (typeof txid !== "string") return null;
+  const clean = txid.trim().toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(clean)) return null;
+  const pairs = clean.match(/../g);
+  return pairs ? pairs.reverse().join("") : null;
+}
+
+function collectRawEntries(parsed) {
   if (!parsed) return [];
   if (Array.isArray(parsed)) return parsed;
-  if (Array.isArray(parsed.transactions)) return parsed.transactions;
-  if (Array.isArray(parsed.transaction_summaries)) return parsed.transaction_summaries;
-  if (Array.isArray(parsed.notes)) return parsed.notes;
-  if (Array.isArray(parsed.orchard_notes) || Array.isArray(parsed.sapling_notes)) {
-    return [...(parsed.orchard_notes || []), ...(parsed.sapling_notes || [])];
+  const groups = [
+    parsed.transactions,
+    parsed.transaction_summaries,
+    parsed.summaries,
+    parsed.messages,
+    parsed.notes,
+    parsed.orchard_notes,
+    parsed.sapling_notes,
+    parsed.unspent_orchard_notes,
+    parsed.spent_orchard_notes,
+    parsed.unspent_sapling_notes,
+    parsed.spent_sapling_notes,
+  ];
+  const out = [];
+  for (const g of groups) {
+    if (Array.isArray(g)) out.push(...g);
   }
-  return [];
+  return out;
+}
+
+function normalizeSingleEntry(entry, currentBlockHeight) {
+  if (!entry || typeof entry !== "object") return null;
+  const rawTxid = String(
+    entry.txid || entry.transaction_id || entry.tx_id || entry.created_in_txid || ""
+  )
+    .trim()
+    .toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(rawTxid)) return null;
+
+  const rawKind = String(entry.kind || entry.tx_type || entry.type || "").toLowerCase();
+  const noteArrays = [
+    ...(Array.isArray(entry.orchard_notes) ? entry.orchard_notes : []),
+    ...(Array.isArray(entry.sapling_notes) ? entry.sapling_notes : []),
+    ...(Array.isArray(entry.basic_orchard_notes) ? entry.basic_orchard_notes : []),
+    ...(Array.isArray(entry.basic_sapling_notes) ? entry.basic_sapling_notes : []),
+    ...(Array.isArray(entry.received_orchard_notes) ? entry.received_orchard_notes : []),
+    ...(Array.isArray(entry.received_sapling_notes) ? entry.received_sapling_notes : []),
+    ...(Array.isArray(entry.incoming_metadata) ? entry.incoming_metadata : []),
+  ];
+
+  let incomingNoteValue = 0;
+  const memos = [];
+  if (Array.isArray(entry.memos)) {
+    for (const m of entry.memos) {
+      if (typeof m === "string" && m.trim()) memos.push(m.trim());
+    }
+  }
+  if (typeof entry.memo === "string" && entry.memo.trim()) {
+    memos.push(entry.memo.trim());
+  }
+  for (const n of noteArrays) {
+    if (!n || typeof n !== "object") continue;
+    const nv = Number(n.value ?? n.amount ?? 0);
+    if (Number.isFinite(nv) && nv > 0) incomingNoteValue += nv;
+    if (typeof n.memo === "string" && n.memo.trim()) memos.push(n.memo.trim());
+  }
+
+  const rawDirect =
+    entry.received_amount ??
+    entry.orchard_value ??
+    entry.sapling_value ??
+    entry.value ??
+    entry.amount ??
+    0;
+  const numericDirect = Number(rawDirect);
+  const outgoingOnly =
+    (/^(?:sent|outgoing|send)$/i.test(rawKind) || numericDirect < 0) && incomingNoteValue <= 0;
+
+  const valueZats = outgoingOnly
+    ? 0
+    : Math.max(incomingNoteValue, Number.isFinite(numericDirect) && numericDirect > 0 ? numericDirect : 0);
+
+  const blockHeight = Number(entry.block_height ?? entry.mined_height ?? entry.height ?? 0) || null;
+  let confirmations = Number(entry.confirmations);
+  if (!Number.isFinite(confirmations)) {
+    if (entry.unconfirmed === true || entry.status === "pending") {
+      confirmations = 0;
+    } else if (currentBlockHeight && blockHeight && currentBlockHeight >= blockHeight) {
+      confirmations = currentBlockHeight - blockHeight + 1;
+    } else {
+      confirmations = 1;
+    }
+  }
+
+  return {
+    txid: rawTxid,
+    kind: outgoingOnly ? rawKind || "sent" : rawKind || "received",
+    outgoing: outgoingOnly,
+    value: valueZats,
+    confirmations,
+    blockHeight,
+    datetime: Number(entry.datetime ?? 0) || 0,
+    memos: [...new Set(memos)],
+  };
+}
+
+function mergeNormalizedTransactions(allRaw, currentBlockHeight) {
+  const byTxid = new Map();
+  for (const raw of allRaw) {
+    const norm = normalizeSingleEntry(raw, currentBlockHeight);
+    if (!norm) continue;
+    const existing = byTxid.get(norm.txid);
+    if (!existing) {
+      byTxid.set(norm.txid, norm);
+      continue;
+    }
+    existing.outgoing = existing.outgoing && norm.outgoing;
+    if (!existing.outgoing && /sent|outgoing/i.test(existing.kind) && !norm.outgoing) {
+      existing.kind = norm.kind;
+    }
+    existing.value = Math.max(existing.value, norm.value);
+    existing.confirmations = Math.max(existing.confirmations, norm.confirmations);
+    existing.blockHeight = existing.blockHeight || norm.blockHeight;
+    existing.datetime = Math.max(existing.datetime, norm.datetime);
+    existing.memos = [...new Set([...existing.memos, ...norm.memos])];
+  }
+  return [...byTxid.values()].sort(
+    (a, b) => (b.blockHeight || 0) - (a.blockHeight || 0) || b.datetime - a.datetime
+  );
+}
+
+function getRecentIncomingTxIds(transactions, limit = 10) {
+  const seen = new Set();
+  const out = [];
+  for (const entry of transactions || []) {
+    const txid = String(entry.txid || entry.transaction_id || "").toLowerCase();
+    if (!/^[a-f0-9]{64}$/.test(txid)) continue;
+    const kind = String(entry.kind || entry.tx_type || "").toLowerCase();
+    if (entry.outgoing === true || (kind && /sent|outgoing/i.test(kind))) continue;
+    if (seen.has(txid)) continue;
+    seen.add(txid);
+    out.push(txid);
+    if (out.length >= limit) break;
+  }
+  return out;
 }
 
 function parseBlockHeight(parsed, rawStdout) {
@@ -770,9 +974,8 @@ function parseBlockHeight(parsed, rawStdout) {
   return match ? Number(match[1]) : null;
 }
 
-async function readWalletStateIntoCache(network) {
+async function readAddressesAndBalance(network) {
   const cache = walletCache[network];
-
   if (!cache.addresses.unifiedAddress) {
     const addrOut = await execWalletCommand(network, ["addresses"], { nosync: true });
     cache.addresses = parseAddresses(extractJsonPayload(addrOut.stdout), addrOut.stdout, network);
@@ -780,22 +983,11 @@ async function readWalletStateIntoCache(network) {
 
   const balOut = await execWalletCommand(network, ["balance"], { nosync: true });
   cache.balances = parseBalances(extractJsonPayload(balOut.stdout));
+}
 
-  let entries = [];
-  for (const cmd of [["summaries"], ["list"], ["notes"]]) {
-    try {
-      const out = await execWalletCommand(network, cmd, { nosync: true });
-      const parsed = extractJsonPayload(out.stdout);
-      const items = normalizeTransactions(parsed);
-      if (items.length > 0) {
-        entries = items;
-        break;
-      }
-    } catch {
-      // Try next command supported by this zingo-cli version
-    }
-  }
-  cache.transactions = entries;
+async function readWalletStateIntoCache(network) {
+  const cache = walletCache[network];
+  await readAddressesAndBalance(network);
 
   for (const hCmd of [["height"], ["sync", "status"]]) {
     try {
@@ -809,6 +1001,21 @@ async function readWalletStateIntoCache(network) {
       // Ignore if unsupported
     }
   }
+
+  const rawEntries = [];
+  for (const cmd of [["summaries"], ["list"], ["messages"], ["notes"]]) {
+    try {
+      const out = await execWalletCommand(network, cmd, { nosync: true });
+      const parsed = extractJsonPayload(out.stdout);
+      const items = collectRawEntries(parsed);
+      if (items.length > 0) {
+        rawEntries.push(...items);
+      }
+    } catch {
+      // Try next command supported by this zingo-cli version
+    }
+  }
+  cache.transactions = mergeNormalizedTransactions(rawEntries, cache.blockHeight);
 }
 
 async function syncWalletWithFallback(network, { timeoutMs = INCREMENTAL_SYNC_TIMEOUT_MS } = {}) {
@@ -856,6 +1063,8 @@ async function syncAndRefreshCache(network) {
   try {
     await enqueueNetworkTask(network, async () => {
       await ensureWalletInitialized(network);
+      // Populate derived vaultAddress immediately so /health displays it even before initial sync finishes
+      await readAddressesAndBalance(network).catch(() => {});
       await syncWalletWithFallback(network, { timeoutMs: syncTimeoutMs });
       await readWalletStateIntoCache(network);
       cache.walletPersisted = hasPersistedWallet(cfg.dataDir);
@@ -884,12 +1093,79 @@ function triggerBackgroundSync(network) {
   void syncAndRefreshCache(network);
 }
 
+async function performRescan(network, requestedBirthday) {
+  const cache = walletCache[network];
+  if (!cache.configured) {
+    throw new Error(`ZCASH_${network.toUpperCase()}_VAULT_SEED is not configured on the relayer.`);
+  }
+
+  const cfg = getNetworkConfig(network);
+  const parsedBirthday =
+    requestedBirthday !== undefined && requestedBirthday !== null && /^\d+$/.test(String(requestedBirthday).trim())
+      ? String(requestedBirthday).trim()
+      : cfg.birthday || null;
+
+  cache.isSyncing = true;
+  cache.syncStartedMs = Date.now();
+  cache.syncStartedAt = new Date(cache.syncStartedMs).toISOString();
+  cache.syncDurationMs = 0;
+
+  try {
+    await enqueueNetworkTask(network, async () => {
+      if (parsedBirthday && cfg.seed) {
+        await ensureWalletInitialized(network, {
+          overrideBirthday: parsedBirthday,
+          forceRecreate: true,
+        });
+        await readAddressesAndBalance(network).catch(() => {});
+        await syncWalletWithFallback(network, { timeoutMs: INITIAL_SYNC_TIMEOUT_MS });
+      } else {
+        await ensureWalletInitialized(network);
+        await readAddressesAndBalance(network).catch(() => {});
+        try {
+          await execWalletCommand(network, ["rescan"], {
+            nosync: true,
+            extraCommands: ["sync poll"],
+            includeSave: true,
+            timeoutMs: INITIAL_SYNC_TIMEOUT_MS,
+          });
+        } catch (err) {
+          if (/timed out/i.test(err?.message || "")) throw err;
+          await execWalletCommand(network, ["rescan"], {
+            waitsync: true,
+            includeSave: true,
+            timeoutMs: INITIAL_SYNC_TIMEOUT_MS,
+          }).catch(() => {});
+          await syncWalletWithFallback(network, { timeoutMs: INITIAL_SYNC_TIMEOUT_MS });
+        }
+      }
+
+      await readWalletStateIntoCache(network);
+      cache.walletPersisted = hasPersistedWallet(cfg.dataDir);
+      cache.synced = true;
+      cache.lastSyncedAt = new Date().toISOString();
+      cache.lastSyncedMs = Date.now();
+      cache.lastError = null;
+    });
+  } catch (err) {
+    cache.lastError = err instanceof Error ? err.message : String(err);
+    console.warn(`[trustpay-shielded-relayer] ${network} rescan error:`, cache.lastError);
+    throw err;
+  } finally {
+    cache.walletPersisted = hasPersistedWallet(cfg.dataDir);
+    cache.syncDurationMs = cache.syncStartedMs ? Date.now() - cache.syncStartedMs : null;
+    cache.isSyncing = false;
+    syncScheduled[network] = false;
+  }
+}
+
 function findMatchingDepositInCache(network, { expectedZats, cleanTxid, expectedMemo, tolerance, minConfirmations }) {
   const cache = walletCache[network];
   for (const entry of cache.transactions) {
     const entryTxid = String(entry.txid || entry.transaction_id || "").toLowerCase();
+    const reversedTxid = reverseHexBytes(entryTxid);
     const kind = String(entry.kind || entry.tx_type || "").toLowerCase();
-    if (kind && /sent|outgoing/.test(kind)) continue;
+    if (entry.outgoing === true || (kind && /sent|outgoing/.test(kind))) continue;
 
     const valueZats = Number(
       entry.value ??
@@ -906,15 +1182,17 @@ function findMatchingDepositInCache(network, { expectedZats, cleanTxid, expected
       ? entry.memos.map(String).join(" ")
       : String(entry.memo || "");
 
-    if (cleanTxid && entryTxid !== cleanTxid) continue;
+    if (cleanTxid && entryTxid !== cleanTxid && reversedTxid !== cleanTxid) continue;
     if (expectedMemo && !cleanTxid && !entryMemos.includes(String(expectedMemo))) continue;
+
+    const matchedTxid = cleanTxid || entryTxid;
 
     if (expectedZats > 0 && valueZats < expectedZats - tolerance) {
       if (cleanTxid) {
         return {
           verified: false,
           found: true,
-          txid: entryTxid,
+          txid: matchedTxid,
           receivedZatoshis: valueZats,
           confirmations,
           error: `Underpaid shielded deposit: received ${valueZats} zatoshis, expected ${expectedZats} zatoshis.`,
@@ -927,18 +1205,18 @@ function findMatchingDepositInCache(network, { expectedZats, cleanTxid, expected
       return {
         verified: false,
         found: true,
-        txid: entryTxid,
+        txid: matchedTxid,
         receivedZatoshis: valueZats,
         confirmations,
         error: `Deposit seen (${confirmations}/${minConfirmations} confirmations).`,
       };
     }
 
-    if (entryTxid) {
+    if (matchedTxid) {
       return {
         verified: true,
         found: true,
-        txid: entryTxid,
+        txid: matchedTxid,
         receivedZatoshis: valueZats,
         confirmations,
         network,
@@ -989,6 +1267,12 @@ function formatNetworkHealth(cache) {
     lastSyncedAt: cache.lastSyncedAt,
     blockHeight: cache.blockHeight,
     lightwalletdUrl: cache.lightwalletdUrl,
+    vaultAddress: cache.addresses?.unifiedAddress || null,
+    saplingAddress: cache.addresses?.saplingAddress || null,
+    transparentAddress: cache.addresses?.transparentAddress || null,
+    shieldedBalanceZatoshis: Number(cache.balances?.totalShieldedZatoshis ?? 0),
+    spendableShieldedZatoshis: Number(cache.balances?.spendableShieldedZatoshis ?? 0),
+    recentTxIds: getRecentIncomingTxIds(cache.transactions, 10),
     lastError: cache.lastError,
     lastOutputSnippet: cache.lastOutputSnippet || "",
   };
@@ -1025,6 +1309,10 @@ app.get("/health", (_req, res) => {
     lastSyncedAt: latestSyncedAt,
     blockHeight: activeBlockHeight,
     lightwalletdUrl: activeHealth.lightwalletdUrl,
+    vaultAddress: activeHealth.vaultAddress,
+    shieldedBalanceZatoshis: activeHealth.shieldedBalanceZatoshis,
+    spendableShieldedZatoshis: activeHealth.spendableShieldedZatoshis,
+    recentTxIds: activeHealth.recentTxIds,
     lastOutputSnippet: activeHealth.lastOutputSnippet,
     networks: {
       testnet: formatNetworkHealth(walletCache.testnet),
@@ -1036,7 +1324,7 @@ app.get("/health", (_req, res) => {
 app.use("/api", checkBearerAuth);
 
 // Fast cached vault info (< 5ms once initialized)
-app.get("/api/vault-info", async (req, res) => {
+async function handleVaultInfo(req, res) {
   const network = req.query.network === "mainnet" ? "mainnet" : "testnet";
   const cache = walletCache[network];
 
@@ -1059,6 +1347,9 @@ app.get("/api/vault-info", async (req, res) => {
       isSyncing: cache.isSyncing,
       lastSyncedAt: cache.lastSyncedAt,
       blockHeight: cache.blockHeight,
+      vaultAddress: cache.addresses.unifiedAddress,
+      shieldedBalanceZatoshis: Number(cache.balances?.totalShieldedZatoshis ?? 0),
+      recentTxIds: getRecentIncomingTxIds(cache.transactions, 10),
       ...cache.addresses,
       ...cache.balances,
     });
@@ -1079,6 +1370,9 @@ app.get("/api/vault-info", async (req, res) => {
         isSyncing: cache.isSyncing,
         lastSyncedAt: cache.lastSyncedAt,
         blockHeight: cache.blockHeight,
+        vaultAddress: cache.addresses.unifiedAddress,
+        shieldedBalanceZatoshis: Number(cache.balances?.totalShieldedZatoshis ?? 0),
+        recentTxIds: getRecentIncomingTxIds(cache.transactions, 10),
         ...cache.addresses,
         ...cache.balances,
       };
@@ -1090,7 +1384,43 @@ app.get("/api/vault-info", async (req, res) => {
       error: err instanceof Error ? err.message : String(err),
     });
   }
-});
+}
+
+app.get("/api/vault-info", handleVaultInfo);
+app.get("/vault-info", checkBearerAuth, handleVaultInfo);
+
+async function handleRescan(req, res) {
+  const { network: rawNetwork, birthday } = req.body || {};
+  const network = rawNetwork === "mainnet" ? "mainnet" : "testnet";
+  const cache = walletCache[network];
+
+  if (!cache.configured) {
+    return res.status(400).json({
+      ok: false,
+      success: false,
+      error: `ZCASH_${network.toUpperCase()}_VAULT_SEED is not configured on the relayer.`,
+    });
+  }
+
+  const parsedBirthday =
+    birthday !== undefined && birthday !== null && /^\d+$/.test(String(birthday).trim())
+      ? Number(String(birthday).trim())
+      : null;
+
+  void performRescan(network, parsedBirthday).catch(() => {});
+
+  return res.status(202).json({
+    ok: true,
+    success: true,
+    rescanning: true,
+    network,
+    birthday: parsedBirthday || getNetworkConfig(network).birthday || null,
+    message: `Triggered ${network} shielded wallet rescan in the background. Poll GET /health for live progress.`,
+  });
+}
+
+app.post("/api/rescan", handleRescan);
+app.post("/rescan", checkBearerAuth, handleRescan);
 
 // Non-blocking deposit verification reading from cached background-synced wallet state (< 50ms)
 async function handleVerifyDeposit(req, res) {

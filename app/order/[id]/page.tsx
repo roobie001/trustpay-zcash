@@ -229,6 +229,57 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
     };
   }, [id]);
 
+  // Continuous 8-second on-chain deposit auto-detection while order awaits payment
+  const orderStatusForVerify = order?.status ?? null;
+  useEffect(() => {
+    const statusStr = String(orderStatusForVerify || "");
+    const isPending = statusStr === "PENDING_PAYMENT" || statusStr === "AWAITING_PAYMENT";
+    if (!isPending) return;
+    let active = true;
+    let inFlight = false;
+
+    async function pollVerifyDeposit() {
+      if (inFlight || !active) return;
+      inFlight = true;
+      try {
+        const res = await fetch(
+          `/api/orders/${encodeURIComponent(id)}/verify-payment?ts=${Date.now()}`,
+          {
+            cache: "no-store",
+            headers: { "cache-control": "no-cache" },
+          }
+        );
+        const data = (await res.json().catch(() => ({}))) as {
+          verified?: boolean;
+          txid?: string;
+        };
+        if (active && data.verified && data.txid) {
+          setOrder((current) =>
+            current
+              ? {
+                ...current,
+                status: "HELD_IN_ESCROW",
+                deposit_txid: data.txid!,
+                fund_txid: data.txid!,
+              }
+              : current
+          );
+        }
+      } catch {
+        // Continue polling every 8s on syncing or transient errors
+      } finally {
+        inFlight = false;
+      }
+    }
+
+    void pollVerifyDeposit();
+    const interval = window.setInterval(() => void pollVerifyDeposit(), 8000);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+    };
+  }, [id, orderStatusForVerify]);
+
   async function copyTrackingLink() {
     const url = `${window.location.origin}/order/${id}`;
     await navigator.clipboard.writeText(url);

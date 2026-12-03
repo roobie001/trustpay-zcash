@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { QRCodeSVG } from "qrcode.react";
 import { Check, Copy, Loader2, QrCode, Shield, ShieldCheck, Wallet, X } from "lucide-react";
 import type { EscrowOrder } from "@/lib/supabase";
@@ -82,14 +82,22 @@ export function ZcashCheckoutModal({
     return () => document.removeEventListener("keydown", closeOnEscape);
   }, [onClose, open]);
 
-  // Live On-Chain Polling: poll /api/orders/[id]/verify-payment every 8 seconds while open
+  const onPaymentSubmittedRef = useRef(onPaymentSubmitted);
+  useEffect(() => {
+    onPaymentSubmittedRef.current = onPaymentSubmitted;
+  }, [onPaymentSubmitted]);
+
+  // Live On-Chain Polling: poll /api/orders/[id]/verify-payment every 8 seconds continuously while open
   useEffect(() => {
     if (!open) return;
     let active = true;
+    let inFlight = false;
 
     async function pollVerification() {
+      if (inFlight || !active) return;
+      inFlight = true;
       try {
-        const res = await fetch(`/api/orders/${order.id}/verify-payment`, {
+        const res = await fetch(`/api/orders/${encodeURIComponent(order.id)}/verify-payment?ts=${Date.now()}`, {
           cache: "no-store",
           headers: { "Cache-Control": "no-cache" },
         });
@@ -105,7 +113,7 @@ export function ZcashCheckoutModal({
         if (data.verified && data.txid) {
           setRelayerSyncing(false);
           setSyncNotice(null);
-          onPaymentSubmitted(data.txid);
+          onPaymentSubmittedRef.current(data.txid);
           return;
         }
 
@@ -119,7 +127,9 @@ export function ZcashCheckoutModal({
           setSyncNotice(null);
         }
       } catch {
-        // Continue polling on transient network errors
+        // Continue polling every 8s on transient network errors
+      } finally {
+        inFlight = false;
       }
     }
 
@@ -132,7 +142,7 @@ export function ZcashCheckoutModal({
       active = false;
       window.clearInterval(interval);
     };
-  }, [open, order.id, onPaymentSubmitted]);
+  }, [open, order.id]);
 
   async function copy(value: string, name: string) {
     try {
