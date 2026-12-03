@@ -156,6 +156,8 @@ function createEmptyCache(network) {
     lightwalletdUrl: serverCandidates[network][0],
     lastError: null,
     lastOutputSnippet: "",
+    lastWalletReadSnippet: "",
+    valueTransfersCount: 0,
     addresses: {
       unifiedAddress: null,
       saplingAddress: null,
@@ -164,6 +166,7 @@ function createEmptyCache(network) {
     balances: {
       spendableShieldedZatoshis: 0,
       totalShieldedZatoshis: 0,
+      unconfirmedShieldedZatoshis: 0,
       spendableTransparentZatoshis: 0,
       raw: {},
     },
@@ -406,44 +409,80 @@ function runZingoCli(
   });
 }
 
+function extractAllJsonValues(rawOutput) {
+  const clean = stripAnsiAndControl(rawOutput);
+  const values = [];
+  let i = 0;
+
+  while (i < clean.length) {
+    const ch = clean[i];
+    if (ch !== "{" && ch !== "[") {
+      i++;
+      continue;
+    }
+
+    const stack = [ch === "{" ? "}" : "]"];
+    let inString = false;
+    let escaped = false;
+    let parsedEnd = -1;
+
+    for (let j = i + 1; j < clean.length; j++) {
+      const c = clean[j];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (c === "\\") {
+          escaped = true;
+        } else if (c === '"') {
+          inString = false;
+        }
+        continue;
+      }
+
+      if (c === '"') {
+        inString = true;
+      } else if (c === "{") {
+        stack.push("}");
+      } else if (c === "[") {
+        stack.push("]");
+      } else if (c === "}" || c === "]") {
+        if (stack[stack.length - 1] !== c) {
+          break;
+        }
+        stack.pop();
+        if (stack.length === 0) {
+          const slice = clean.slice(i, j + 1);
+          try {
+            values.push(JSON.parse(slice));
+            parsedEnd = j;
+          } catch {
+            // Not valid JSON; advance past starting bracket
+          }
+          break;
+        }
+      }
+    }
+
+    i = parsedEnd >= 0 ? parsedEnd + 1 : i + 1;
+  }
+
+  return values;
+}
+
 function extractJsonPayload(rawOutput) {
-  const trimmed = rawOutput.trim();
+  const trimmed = stripAnsiAndControl(rawOutput).trim();
   if (!trimmed) return null;
 
   try {
     return JSON.parse(trimmed);
   } catch {
-    // Strip ANSI / sync progress lines and parse the last JSON object or array
+    // Extract balanced JSON objects/arrays mixed with REPL prompts
   }
 
-  const lines = trimmed.split(/\r?\n/);
-  for (let start = lines.length - 1; start >= 0; start--) {
-    const line = lines[start].trim();
-    if (line.startsWith("{") || line.startsWith("[")) {
-      const candidate = lines.slice(start).join("\n");
-      try {
-        return JSON.parse(candidate);
-      } catch {
-        // Keep scanning backward
-      }
-    }
+  const all = extractAllJsonValues(trimmed);
+  if (all.length > 0) {
+    return all[all.length - 1];
   }
-
-  const firstObj = trimmed.indexOf("{");
-  const firstArr = trimmed.indexOf("[");
-  const starts = [firstObj, firstArr].filter((i) => i >= 0);
-  if (starts.length > 0) {
-    const startIdx = Math.min(...starts);
-    const endIdx = Math.max(trimmed.lastIndexOf("}"), trimmed.lastIndexOf("]"));
-    if (endIdx > startIdx) {
-      try {
-        return JSON.parse(trimmed.slice(startIdx, endIdx + 1));
-      } catch {
-        return null;
-      }
-    }
-  }
-
   return null;
 }
 
@@ -695,34 +734,68 @@ async function syncWallet(network, { timeoutMs = INCREMENTAL_SYNC_TIMEOUT_MS } =
 }
 
 function parseBalances(balanceJson) {
-  const b = balanceJson || {};
-  const orchardSpendable = Number(
-    b.spendable_orchard_balance ?? b.confirmed_orchard_balance ?? b.orchard_balance ?? 0
+  const b = balanceJson && typeof balanceJson === "object" ? balanceJson : {};
+  const orchardConfirmed = Number(
+    b.confirmed_orchard_balance ?? b.spendable_orchard_balance ?? b.orchard_balance ?? 0
   );
-  const saplingSpendable = Number(
-    b.spendable_sapling_balance ??
-      b.confirmed_sapling_balance ??
+  const orchardSpendable = Number(b.spendable_orchard_balance ?? orchardConfirmed);
+  const orchardUnconfirmed = Number(
+    b.unconfirmed_orchard_balance ?? b.pending_orchard_balance ?? 0
+  );
+  const orchardTotal = Number(
+    b.total_orchard_balance ?? orchardConfirmed + orchardUnconfirmed
+  );
+
+  const saplingConfirmed = Number(
+    b.confirmed_sapling_balance ??
+      b.spendable_sapling_balance ??
       b.verified_sapling_balance ??
       b.sapling_balance ??
       0
   );
+  const saplingSpendable = Number(b.spendable_sapling_balance ?? saplingConfirmed);
+  const saplingUnconfirmed = Number(
+    b.unconfirmed_sapling_balance ??
+      b.unverified_sapling_balance ??
+      b.pending_sapling_balance ??
+      0
+  );
+  const saplingTotal = Number(
+    b.total_sapling_balance ?? saplingConfirmed + saplingUnconfirmed
+  );
+
   const transparentSpendable = Number(
     b.confirmed_transparent_balance ?? b.transparent_balance ?? 0
   );
-  const unconfirmedOrchard = Number(b.unconfirmed_orchard_balance ?? 0);
-  const unconfirmedSapling = Number(b.unconfirmed_sapling_balance ?? b.unverified_sapling_balance ?? 0);
+
+  const unconfirmedShielded = Math.max(
+    orchardUnconfirmed + saplingUnconfirmed,
+    Math.max(0, orchardTotal - orchardConfirmed) + Math.max(0, saplingTotal - saplingConfirmed)
+  );
+  const totalShielded = Math.max(
+    orchardTotal + saplingTotal,
+    orchardConfirmed + saplingConfirmed + unconfirmedShielded
+  );
 
   return {
     spendableShieldedZatoshis: orchardSpendable + saplingSpendable,
-    totalShieldedZatoshis:
-      Number(b.total_orchard_balance ?? orchardSpendable + unconfirmedOrchard) +
-      Number(b.total_sapling_balance ?? saplingSpendable + unconfirmedSapling),
+    totalShieldedZatoshis: totalShielded,
+    unconfirmedShieldedZatoshis: unconfirmedShielded,
     spendableTransparentZatoshis: transparentSpendable,
     raw: b,
   };
 }
 
-function parseAddresses(addressesJson, rawStdout, network) {
+function isStandaloneTransparentAddress(addr, network) {
+  if (typeof addr !== "string") return false;
+  const trimmed = addr.trim();
+  if (network === "testnet") {
+    return /^(?:tm|t2)[a-zA-Z0-9]{25,45}$/.test(trimmed);
+  }
+  return /^(?:t1|t3)[a-zA-Z0-9]{25,45}$/.test(trimmed);
+}
+
+function parseAddresses(addressesJson, _rawStdout, network) {
   let unifiedAddress = null;
   let saplingAddress = null;
   let transparentAddress = null;
@@ -731,47 +804,45 @@ function parseAddresses(addressesJson, rawStdout, network) {
     ? addressesJson
     : addressesJson && Array.isArray(addressesJson.addresses)
     ? addressesJson.addresses
+    : addressesJson && typeof addressesJson === "object"
+    ? [addressesJson]
     : [];
 
   for (const entry of list) {
     if (typeof entry === "string") {
-      if (/^(?:utest1|u1)/i.test(entry) && !unifiedAddress) unifiedAddress = entry;
-      if (/^(?:ztestsapling1|zs1)/i.test(entry) && !saplingAddress) saplingAddress = entry;
-      if (/^(?:tm|t2|t1|t3)/i.test(entry) && !transparentAddress) transparentAddress = entry;
+      const s = entry.trim();
+      if (/^(?:utest1|u1)[a-z0-9]{40,}$/i.test(s) && !unifiedAddress) unifiedAddress = s;
+      else if (/^(?:ztestsapling1|zs1)[a-z0-9]{40,}$/i.test(s) && !saplingAddress) saplingAddress = s;
+      else if (isStandaloneTransparentAddress(s, network) && !transparentAddress) {
+        transparentAddress = s;
+      }
       continue;
     }
     if (entry && typeof entry === "object") {
       const encoded = entry.encoded_address || entry.address || entry.ua;
       if (typeof encoded === "string") {
-        if (/^(?:utest1|u1)/i.test(encoded) && !unifiedAddress) unifiedAddress = encoded;
-        if (/^(?:ztestsapling1|zs1)/i.test(encoded) && !saplingAddress) saplingAddress = encoded;
-        if (/^(?:tm|t2|t1|t3)/i.test(encoded) && !transparentAddress) transparentAddress = encoded;
+        const s = encoded.trim();
+        if (/^(?:utest1|u1)[a-z0-9]{40,}$/i.test(s) && !unifiedAddress) unifiedAddress = s;
+        else if (/^(?:ztestsapling1|zs1)[a-z0-9]{40,}$/i.test(s) && !saplingAddress) saplingAddress = s;
+        else if (isStandaloneTransparentAddress(s, network) && !transparentAddress) {
+          transparentAddress = s;
+        }
       }
       if (entry.receivers && typeof entry.receivers === "object") {
-        if (typeof entry.receivers.sapling === "string" && !saplingAddress) {
-          saplingAddress = entry.receivers.sapling;
+        const recvSap = entry.receivers.sapling;
+        const recvTrans = entry.receivers.transparent;
+        if (
+          typeof recvSap === "string" &&
+          /^(?:ztestsapling1|zs1)[a-z0-9]{40,}$/i.test(recvSap.trim()) &&
+          !saplingAddress
+        ) {
+          saplingAddress = recvSap.trim();
         }
-        if (typeof entry.receivers.transparent === "string" && !transparentAddress) {
-          transparentAddress = entry.receivers.transparent;
+        if (isStandaloneTransparentAddress(recvTrans, network) && !transparentAddress) {
+          transparentAddress = recvTrans.trim();
         }
       }
     }
-  }
-
-  if (!unifiedAddress) {
-    const uaRegex = network === "testnet" ? /utest1[a-z0-9]{40,}/i : /u1[a-z0-9]{40,}/i;
-    const match = rawStdout.match(uaRegex);
-    if (match) unifiedAddress = match[0];
-  }
-  if (!saplingAddress) {
-    const sapRegex = network === "testnet" ? /ztestsapling1[a-z0-9]{40,}/i : /zs1[a-z0-9]{40,}/i;
-    const match = rawStdout.match(sapRegex);
-    if (match) saplingAddress = match[0];
-  }
-  if (!transparentAddress) {
-    const tRegex = network === "testnet" ? /(?:tm|t2)[a-z0-9]{25,}/i : /(?:t1|t3)[a-z0-9]{25,}/i;
-    const match = rawStdout.match(tRegex);
-    if (match) transparentAddress = match[0];
   }
 
   return { unifiedAddress, saplingAddress, transparentAddress };
@@ -819,6 +890,8 @@ function collectRawEntries(parsed) {
   if (!parsed) return [];
   if (Array.isArray(parsed)) return parsed;
   const groups = [
+    parsed.value_transfers,
+    parsed.valueTransfers,
     parsed.transactions,
     parsed.transaction_summaries,
     parsed.summaries,
@@ -848,6 +921,7 @@ function normalizeSingleEntry(entry, currentBlockHeight) {
   if (!/^[a-f0-9]{64}$/.test(rawTxid)) return null;
 
   const rawKind = String(entry.kind || entry.tx_type || entry.type || "").toLowerCase();
+  const txStatus = String(entry.status || "").toLowerCase();
   const noteArrays = [
     ...(Array.isArray(entry.orchard_notes) ? entry.orchard_notes : []),
     ...(Array.isArray(entry.sapling_notes) ? entry.sapling_notes : []),
@@ -890,21 +964,25 @@ function normalizeSingleEntry(entry, currentBlockHeight) {
     ? 0
     : Math.max(incomingNoteValue, Number.isFinite(numericDirect) && numericDirect > 0 ? numericDirect : 0);
 
-  const blockHeight = Number(entry.block_height ?? entry.mined_height ?? entry.height ?? 0) || null;
+  const blockHeight =
+    Number(entry.blockheight ?? entry.block_height ?? entry.mined_height ?? entry.height ?? 0) || null;
   let confirmations = Number(entry.confirmations);
   if (!Number.isFinite(confirmations)) {
-    if (entry.unconfirmed === true || entry.status === "pending") {
+    if (txStatus === "pending" || txStatus === "calculated" || entry.unconfirmed === true) {
       confirmations = 0;
-    } else if (currentBlockHeight && blockHeight && currentBlockHeight >= blockHeight) {
-      confirmations = currentBlockHeight - blockHeight + 1;
-    } else {
+    } else if (currentBlockHeight && blockHeight) {
+      confirmations = Math.max(0, currentBlockHeight - blockHeight + 1);
+    } else if (txStatus === "confirmed") {
       confirmations = 1;
+    } else {
+      confirmations = 0;
     }
   }
 
   return {
     txid: rawTxid,
     kind: outgoingOnly ? rawKind || "sent" : rawKind || "received",
+    status: txStatus || (confirmations > 0 ? "confirmed" : "pending"),
     outgoing: outgoingOnly,
     value: valueZats,
     confirmations,
@@ -974,6 +1052,38 @@ function parseBlockHeight(parsed, rawStdout) {
   return match ? Number(match[1]) : null;
 }
 
+function isBalancePayload(val) {
+  return Boolean(
+    val &&
+      typeof val === "object" &&
+      !Array.isArray(val) &&
+      ("confirmed_orchard_balance" in val ||
+        "unconfirmed_orchard_balance" in val ||
+        "spendable_orchard_balance" in val ||
+        "total_orchard_balance" in val ||
+        "confirmed_sapling_balance" in val ||
+        "total_sapling_balance" in val ||
+        "confirmed_transparent_balance" in val)
+  );
+}
+
+function isValueTransfersPayload(val) {
+  if (!val) return false;
+  if (Array.isArray(val)) {
+    return (
+      val.length === 0 ||
+      val.some(
+        (item) =>
+          item &&
+          typeof item === "object" &&
+          ("txid" in item || "transaction_id" in item) &&
+          ("kind" in item || "blockheight" in item || "status" in item || "value" in item)
+      )
+    );
+  }
+  return typeof val === "object" && Array.isArray(val.value_transfers);
+}
+
 async function readAddressesAndBalance(network) {
   const cache = walletCache[network];
   if (!cache.addresses.unifiedAddress) {
@@ -982,40 +1092,103 @@ async function readAddressesAndBalance(network) {
   }
 
   const balOut = await execWalletCommand(network, ["balance"], { nosync: true });
-  cache.balances = parseBalances(extractJsonPayload(balOut.stdout));
+  const balValues = extractAllJsonValues(balOut.stdout);
+  const balJson = balValues.find(isBalancePayload) || extractJsonPayload(balOut.stdout);
+  if (balJson) {
+    cache.balances = parseBalances(balJson);
+  }
 }
 
 async function readWalletStateIntoCache(network) {
   const cache = walletCache[network];
-  await readAddressesAndBalance(network);
+  const { baseArgs } = await ensureWalletInitialized(network);
 
-  for (const hCmd of [["height"], ["sync", "status"]]) {
+  if (!cache.addresses.unifiedAddress) {
+    const addrOut = await execWalletCommand(network, ["addresses"], { nosync: true });
+    cache.addresses = parseAddresses(extractJsonPayload(addrOut.stdout), addrOut.stdout, network);
+  }
+
+  // Run fast single-process --nosync batch read (< 300ms) for balance, value_transfers, summaries, notes, and height
+  const batchOut = await runZingoCli(["--nosync", ...baseArgs], {
+    stdinCommands: "balance\nvalue_transfers\nsummaries\nnotes\nheight\nquit\n",
+    timeoutMs: COMMAND_TIMEOUT_MS,
+    network,
+  });
+
+  const parsedValues = extractAllJsonValues(batchOut.stdout);
+  let balanceJson = null;
+  let valueTransfersList = null;
+  const rawEntries = [];
+
+  for (const val of parsedValues) {
+    if (isBalancePayload(val) && !balanceJson) {
+      balanceJson = val;
+      continue;
+    }
+
+    const h = parseBlockHeight(val, "");
+    if (h && h > 1000 && (!cache.blockHeight || h > cache.blockHeight)) {
+      cache.blockHeight = h;
+    }
+
+    if (Array.isArray(val)) {
+      if (valueTransfersList === null && isValueTransfersPayload(val)) {
+        valueTransfersList = val;
+      }
+      rawEntries.push(...val);
+      continue;
+    }
+
+    if (val && typeof val === "object") {
+      if (Array.isArray(val.value_transfers) && valueTransfersList === null) {
+        valueTransfersList = val.value_transfers;
+      }
+      const items = collectRawEntries(val);
+      if (items.length > 0) {
+        rawEntries.push(...items);
+      }
+    }
+  }
+
+  if (balanceJson) {
+    cache.balances = parseBalances(balanceJson);
+  } else {
+    await readAddressesAndBalance(network).catch(() => {});
+  }
+
+  if (!cache.blockHeight) {
+    const h = parseBlockHeight(null, batchOut.stdout);
+    if (h) cache.blockHeight = h;
+  }
+
+  if (rawEntries.length === 0) {
+    // Secondary fallback for older zingo-cli builds that use `list` / `messages`
     try {
-      const out = await execWalletCommand(network, hCmd, { nosync: true });
-      const h = parseBlockHeight(extractJsonPayload(out.stdout), out.stdout);
-      if (h) {
-        cache.blockHeight = h;
-        break;
+      const legacyOut = await runZingoCli(["--nosync", ...baseArgs], {
+        stdinCommands: "list\nmessages\nquit\n",
+        timeoutMs: COMMAND_TIMEOUT_MS,
+        network,
+      });
+      for (const val of extractAllJsonValues(legacyOut.stdout)) {
+        rawEntries.push(...collectRawEntries(val));
       }
     } catch {
       // Ignore if unsupported
     }
   }
 
-  const rawEntries = [];
-  for (const cmd of [["summaries"], ["list"], ["messages"], ["notes"]]) {
-    try {
-      const out = await execWalletCommand(network, cmd, { nosync: true });
-      const parsed = extractJsonPayload(out.stdout);
-      const items = collectRawEntries(parsed);
-      if (items.length > 0) {
-        rawEntries.push(...items);
-      }
-    } catch {
-      // Try next command supported by this zingo-cli version
-    }
-  }
   cache.transactions = mergeNormalizedTransactions(rawEntries, cache.blockHeight);
+  cache.valueTransfersCount =
+    valueTransfersList !== null ? valueTransfersList.length : cache.transactions.length;
+
+  const diagnosticSummary =
+    balanceJson !== null || valueTransfersList !== null
+      ? JSON.stringify({
+          balance: balanceJson || cache.balances.raw,
+          value_transfers: valueTransfersList ?? [],
+        })
+      : stripAnsiAndControl(batchOut.stdout).trim();
+  cache.lastWalletReadSnippet = diagnosticSummary.slice(0, 400);
 }
 
 async function syncWalletWithFallback(network, { timeoutMs = INCREMENTAL_SYNC_TIMEOUT_MS } = {}) {
@@ -1272,7 +1445,10 @@ function formatNetworkHealth(cache) {
     transparentAddress: cache.addresses?.transparentAddress || null,
     shieldedBalanceZatoshis: Number(cache.balances?.totalShieldedZatoshis ?? 0),
     spendableShieldedZatoshis: Number(cache.balances?.spendableShieldedZatoshis ?? 0),
+    unconfirmedBalanceZatoshis: Number(cache.balances?.unconfirmedShieldedZatoshis ?? 0),
+    valueTransfersCount: Number(cache.valueTransfersCount ?? 0),
     recentTxIds: getRecentIncomingTxIds(cache.transactions, 10),
+    lastWalletReadSnippet: cache.lastWalletReadSnippet || "",
     lastError: cache.lastError,
     lastOutputSnippet: cache.lastOutputSnippet || "",
   };
@@ -1312,7 +1488,10 @@ app.get("/health", (_req, res) => {
     vaultAddress: activeHealth.vaultAddress,
     shieldedBalanceZatoshis: activeHealth.shieldedBalanceZatoshis,
     spendableShieldedZatoshis: activeHealth.spendableShieldedZatoshis,
+    unconfirmedBalanceZatoshis: activeHealth.unconfirmedBalanceZatoshis,
+    valueTransfersCount: activeHealth.valueTransfersCount,
     recentTxIds: activeHealth.recentTxIds,
+    lastWalletReadSnippet: activeHealth.lastWalletReadSnippet,
     lastOutputSnippet: activeHealth.lastOutputSnippet,
     networks: {
       testnet: formatNetworkHealth(walletCache.testnet),
@@ -1430,8 +1609,17 @@ async function handleVerifyDeposit(req, res) {
     txid: rawTxid,
     memo: expectedMemo,
     toleranceZatoshis = 1000,
-    minConfirmations = Number(process.env.ZCASH_MIN_DEPOSIT_CONFIRMATIONS || 0),
+    minConfirmations: rawMinConfirmations,
   } = req.body || {};
+
+  const envMinConfirmations =
+    process.env.ZCASH_ALLOW_UNCONFIRMED_UTXOS === "true"
+      ? 0
+      : Number(process.env.ZCASH_MIN_DEPOSIT_CONFIRMATIONS || 0);
+  const minConfirmations =
+    rawMinConfirmations !== undefined && rawMinConfirmations !== null
+      ? Math.max(0, Number(rawMinConfirmations))
+      : Math.max(0, envMinConfirmations);
 
   const network = rawNetwork === "mainnet" ? "mainnet" : "testnet";
   const cache = walletCache[network];
@@ -1450,12 +1638,7 @@ async function handleVerifyDeposit(req, res) {
   const tolerance = Math.max(0, Number(toleranceZatoshis || 0));
   const cleanTxid = typeof rawTxid === "string" && rawTxid.trim() ? rawTxid.trim().toLowerCase() : null;
 
-  // Refresh in background if cache is older than 15 seconds (never block the HTTP response)
-  if (!cache.synced || Date.now() - cache.lastSyncedMs > SYNC_INTERVAL_MS) {
-    triggerBackgroundSync(network);
-  }
-
-  const match = findMatchingDepositInCache(network, {
+  let match = findMatchingDepositInCache(network, {
     expectedZats,
     cleanTxid,
     expectedMemo,
@@ -1464,6 +1647,9 @@ async function handleVerifyDeposit(req, res) {
   });
 
   if (match) {
+    if (Date.now() - cache.lastSyncedMs > SYNC_INTERVAL_MS) {
+      triggerBackgroundSync(network);
+    }
     return res.json({
       ok: true,
       success: true,
@@ -1472,6 +1658,54 @@ async function handleVerifyDeposit(req, res) {
       lastSyncedAt: cache.lastSyncedAt,
       blockHeight: cache.blockHeight,
     });
+  }
+
+  // When cache misses and no sync is currently active, run immediate incremental sync + value_transfers refresh
+  if (!cache.isSyncing && (cache.synced || cache.walletPersisted || hasPersistedWallet(getNetworkConfig(network).dataDir))) {
+    cache.isSyncing = true;
+    cache.syncStartedMs = Date.now();
+    cache.syncStartedAt = new Date(cache.syncStartedMs).toISOString();
+    cache.syncDurationMs = 0;
+    try {
+      await enqueueNetworkTask(network, async () => {
+        await ensureWalletInitialized(network);
+        await syncWalletWithFallback(network, {
+          timeoutMs: Math.min(20_000, INCREMENTAL_SYNC_TIMEOUT_MS),
+        });
+        await readWalletStateIntoCache(network);
+        cache.walletPersisted = hasPersistedWallet(getNetworkConfig(network).dataDir);
+        cache.synced = true;
+        cache.lastSyncedAt = new Date().toISOString();
+        cache.lastSyncedMs = Date.now();
+        cache.lastError = null;
+      });
+    } catch (syncErr) {
+      cache.lastError = syncErr instanceof Error ? syncErr.message : String(syncErr);
+    } finally {
+      cache.syncDurationMs = cache.syncStartedMs ? Date.now() - cache.syncStartedMs : null;
+      cache.isSyncing = false;
+    }
+
+    match = findMatchingDepositInCache(network, {
+      expectedZats,
+      cleanTxid,
+      expectedMemo,
+      tolerance,
+      minConfirmations,
+    });
+
+    if (match) {
+      return res.json({
+        ok: true,
+        success: true,
+        ...match,
+        syncing: cache.isSyncing,
+        lastSyncedAt: cache.lastSyncedAt,
+        blockHeight: cache.blockHeight,
+      });
+    }
+  } else if (!cache.synced || Date.now() - cache.lastSyncedMs > SYNC_INTERVAL_MS) {
+    triggerBackgroundSync(network);
   }
 
   // Relayer still doing initial startup sync (or currently syncing with empty/unmatched cache)
