@@ -186,6 +186,10 @@ function enqueueNetworkTask(network, fn) {
   return next;
 }
 
+const TESTNET_SAFE_BIRTHDAY_FLOOR = Number(
+  process.env.ZCASH_TESTNET_BIRTHDAY_FLOOR || 4_688_500
+);
+
 function getNetworkConfig(network) {
   if (network !== "testnet" && network !== "mainnet") {
     throw new Error("Invalid network. Expected 'testnet' or 'mainnet'.");
@@ -203,7 +207,17 @@ function getNetworkConfig(network) {
   const server = candidates[idx] || DEFAULT_SERVER_LISTS[network][0];
 
   const dataDir = path.join(DATA_DIR, network);
-  const birthday = birthdayRaw && /^\d+$/.test(birthdayRaw) ? birthdayRaw : undefined;
+  const configuredNum = birthdayRaw && /^\d+$/.test(birthdayRaw) ? Number(birthdayRaw) : null;
+  let birthday = configuredNum && configuredNum > 0 ? String(configuredNum) : undefined;
+  if (isTestnet) {
+    const safeFloor =
+      Number.isFinite(TESTNET_SAFE_BIRTHDAY_FLOOR) && TESTNET_SAFE_BIRTHDAY_FLOOR > 0
+        ? TESTNET_SAFE_BIRTHDAY_FLOOR
+        : 4_688_500;
+    const clamped =
+      configuredNum && configuredNum > 0 ? Math.min(configuredNum, safeFloor) : safeFloor;
+    birthday = String(clamped);
+  }
 
   return {
     network,
@@ -580,6 +594,7 @@ async function ensureWalletInitialized(
       ? String(overrideBirthday)
       : cfg.birthday || null;
 
+  let recreated = false;
   if (hasPersistedWallet(cfg.dataDir)) {
     const recordedBirthday = readRecordedBirthday(cfg.dataDir);
     const shouldReinitFromEarlierBirthday =
@@ -599,10 +614,12 @@ async function ensureWalletInitialized(
       clearPersistedWalletFiles(cfg.dataDir);
       walletCache[network].synced = false;
       walletCache[network].initialized = false;
+      recreated = true;
     }
   }
 
   if (!hasPersistedWallet(cfg.dataDir)) {
+    recreated = true;
     if (!cfg.seed) {
       throw new Error(
         `Wallet for ${network} is not initialized and ZCASH_${network.toUpperCase()}_VAULT_SEED is missing.`
@@ -662,7 +679,7 @@ async function ensureWalletInitialized(
   walletCache[network].initialized = true;
   walletCache[network].walletPersisted = hasPersistedWallet(cfg.dataDir);
   const activeCfg = getNetworkConfig(network);
-  return { cfg: activeCfg, baseArgs: buildBaseArgs(activeCfg.server) };
+  return { cfg: activeCfg, baseArgs: buildBaseArgs(activeCfg.server), recreated };
 }
 
 async function execWalletCommand(
@@ -1161,34 +1178,41 @@ async function readWalletStateIntoCache(network) {
     if (h) cache.blockHeight = h;
   }
 
-  if (rawEntries.length === 0) {
-    // Secondary fallback for older zingo-cli builds that use `list` / `messages`
-    try {
-      const legacyOut = await runZingoCli(["--nosync", ...baseArgs], {
-        stdinCommands: "list\nmessages\nquit\n",
-        timeoutMs: COMMAND_TIMEOUT_MS,
-        network,
-      });
-      for (const val of extractAllJsonValues(legacyOut.stdout)) {
-        rawEntries.push(...collectRawEntries(val));
-      }
-    } catch {
-      // Ignore if unsupported
-    }
-  }
-
   cache.transactions = mergeNormalizedTransactions(rawEntries, cache.blockHeight);
   cache.valueTransfersCount =
     valueTransfersList !== null ? valueTransfersList.length : cache.transactions.length;
 
+  const compactTransfers = (valueTransfersList ?? cache.transactions).map((t) => ({
+    txid: t.txid || t.transaction_id || null,
+    kind: t.kind || null,
+    value: Number(t.value ?? t.amount ?? 0),
+    status: t.status || null,
+    blockheight: t.blockheight ?? t.block_height ?? t.blockHeight ?? null,
+  }));
+
+  const rawBal = balanceJson || cache.balances.raw || {};
+  const compactBalance = {
+    confirmed_orchard: Number(rawBal.confirmed_orchard_balance ?? rawBal.spendable_orchard_balance ?? 0),
+    unconfirmed_orchard: Number(rawBal.unconfirmed_orchard_balance ?? 0),
+    total_orchard: Number(rawBal.total_orchard_balance ?? 0),
+    confirmed_sapling: Number(rawBal.confirmed_sapling_balance ?? rawBal.spendable_sapling_balance ?? 0),
+    unconfirmed_sapling: Number(rawBal.unconfirmed_sapling_balance ?? 0),
+    total_sapling: Number(rawBal.total_sapling_balance ?? 0),
+  };
+
   const diagnosticSummary =
-    balanceJson !== null || valueTransfersList !== null
+    balanceJson !== null || valueTransfersList !== null || cache.transactions.length > 0
       ? JSON.stringify({
-          balance: balanceJson || cache.balances.raw,
-          value_transfers: valueTransfersList ?? [],
+          value_transfers: compactTransfers,
+          balance: compactBalance,
         })
       : stripAnsiAndControl(batchOut.stdout).trim();
-  cache.lastWalletReadSnippet = diagnosticSummary.slice(0, 400);
+
+  cache.lastWalletReadSnippet = diagnosticSummary.slice(0, 600);
+  console.log(
+    `[trustpay-shielded-relayer] ${network} wallet read (transfers=${cache.valueTransfersCount}, totalShielded=${cache.balances.totalShieldedZatoshis}):`,
+    cache.lastWalletReadSnippet
+  );
 }
 
 async function syncWalletWithFallback(network, { timeoutMs = INCREMENTAL_SYNC_TIMEOUT_MS } = {}) {
@@ -1223,9 +1247,6 @@ async function syncAndRefreshCache(network) {
 
   const cfg = getNetworkConfig(network);
   const walletExistedBeforeSync = hasPersistedWallet(cfg.dataDir);
-  const syncTimeoutMs = walletExistedBeforeSync
-    ? INCREMENTAL_SYNC_TIMEOUT_MS
-    : INITIAL_SYNC_TIMEOUT_MS;
 
   cache.dataDir = cfg.dataDir;
   cache.walletPersisted = walletExistedBeforeSync;
@@ -1235,10 +1256,14 @@ async function syncAndRefreshCache(network) {
   cache.syncDurationMs = 0;
   try {
     await enqueueNetworkTask(network, async () => {
-      await ensureWalletInitialized(network);
+      const { recreated } = await ensureWalletInitialized(network);
+      const effectiveTimeoutMs =
+        recreated || !walletExistedBeforeSync
+          ? INITIAL_SYNC_TIMEOUT_MS
+          : INCREMENTAL_SYNC_TIMEOUT_MS;
       // Populate derived vaultAddress immediately so /health displays it even before initial sync finishes
       await readAddressesAndBalance(network).catch(() => {});
-      await syncWalletWithFallback(network, { timeoutMs: syncTimeoutMs });
+      await syncWalletWithFallback(network, { timeoutMs: effectiveTimeoutMs });
       await readWalletStateIntoCache(network);
       cache.walletPersisted = hasPersistedWallet(cfg.dataDir);
       cache.synced = true;
