@@ -1,6 +1,7 @@
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import express from "express";
 
@@ -82,7 +83,7 @@ const EXPLORER_BASES = {
     ),
 };
 
-const COMMAND_TIMEOUT_MS = Number(process.env.ZINGO_CMD_TIMEOUT_MS || 180_000);
+const COMMAND_TIMEOUT_MS = Number(process.env.ZINGO_CMD_TIMEOUT_MS || 90_000);
 const SYNC_INTERVAL_MS = Number(process.env.ZINGO_SYNC_INTERVAL_MS || 15_000);
 const ZIP317_FEE_ZATOSHIS = Number(process.env.ZCASH_MINER_FEE_ZATOSHIS || 10_000);
 
@@ -107,11 +108,15 @@ function createEmptyCache(network) {
     initialized: false,
     synced: false,
     isSyncing: false,
+    syncStartedAt: null,
+    syncStartedMs: 0,
+    syncDurationMs: null,
     lastSyncedAt: null,
     lastSyncedMs: 0,
     blockHeight: null,
     lightwalletdUrl: serverCandidates[network][0],
     lastError: null,
+    lastOutputSnippet: "",
     addresses: {
       unifiedAddress: null,
       saplingAddress: null,
@@ -217,67 +222,97 @@ function hasPersistedWallet(dataDir) {
   }
 }
 
-function runZingoCli(args, { stdinCommands, timeoutMs = COMMAND_TIMEOUT_MS, env = process.env } = {}) {
-  return new Promise((resolve, reject) => {
-    if (!stdinCommands) {
-      execFile(
-        ZINGO_BIN,
-        args,
-        { maxBuffer: 16 * 1024 * 1024, timeout: timeoutMs, env },
-        (error, stdout, stderr) => {
-          if (error) {
-            return reject(
-              new Error(
-                `zingo-cli failed (${error.code ?? "err"}): ${(stderr || stdout || error.message).trim()}`
-              )
-            );
-          }
-          resolve({ stdout: stdout || "", stderr: stderr || "" });
-        }
-      );
-      return;
-    }
+const ANSI_ESCAPE_RE = new RegExp("\\u001b\\[[0-9;?]*[A-Za-z]", "g");
 
+function stripAnsiAndControl(text) {
+  return String(text || "")
+    .replace(ANSI_ESCAPE_RE, "")
+    .replace(/\r+/g, "\n");
+}
+
+function formatOutputSnippet(rawOutput) {
+  const clean = stripAnsiAndControl(rawOutput).trim();
+  if (!clean) return "";
+  return clean.length > 300 ? clean.slice(-300) : clean;
+}
+
+function normalizeBatchStdin(stdinCommands) {
+  const base = typeof stdinCommands === "string" ? stdinCommands.replace(/\r\n/g, "\n").trimEnd() : "";
+  if (!base) return "quit\n";
+  if (/(?:^|\n)quit\s*$/i.test(base)) {
+    return `${base}\n`;
+  }
+  return `${base}\nquit\n`;
+}
+
+function recordOutputSnippet(network, stdout, stderr) {
+  if (!network || !walletCache[network]) return;
+  const combined = [stdout, stderr].filter(Boolean).join("\n");
+  const snippet = formatOutputSnippet(combined);
+  if (snippet) {
+    walletCache[network].lastOutputSnippet = snippet;
+  }
+}
+
+function runZingoCli(
+  args,
+  { stdinCommands, timeoutMs = COMMAND_TIMEOUT_MS, env = process.env, network = null } = {}
+) {
+  return new Promise((resolve, reject) => {
     const child = spawn(ZINGO_BIN, args, { stdio: ["pipe", "pipe", "pipe"], env });
     let stdout = "";
     let stderr = "";
     let finished = false;
+    const batchInput = normalizeBatchStdin(stdinCommands);
 
     const timer = setTimeout(() => {
       if (!finished) {
         finished = true;
-        child.kill("SIGKILL");
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Process already exited
+        }
+        recordOutputSnippet(network, stdout, stderr);
         reject(new Error(`zingo-cli timed out after ${timeoutMs}ms`));
       }
     }, timeoutMs);
 
     child.stdout.on("data", (chunk) => {
       stdout += chunk.toString("utf8");
+      recordOutputSnippet(network, stdout, stderr);
     });
     child.stderr.on("data", (chunk) => {
       stderr += chunk.toString("utf8");
+      recordOutputSnippet(network, stdout, stderr);
     });
     child.on("error", (err) => {
       clearTimeout(timer);
       if (!finished) {
         finished = true;
+        recordOutputSnippet(network, stdout, stderr);
         reject(err);
       }
     });
-    child.on("close", (code) => {
+    child.on("close", (code, signal) => {
       clearTimeout(timer);
       if (!finished) {
         finished = true;
+        recordOutputSnippet(network, stdout, stderr);
         if (code !== 0) {
-          reject(new Error(`zingo-cli exited ${code}: ${(stderr || stdout).trim()}`));
+          const detail = formatOutputSnippet(stderr || stdout) || `signal ${signal || "unknown"}`;
+          reject(new Error(`zingo-cli exited ${code ?? "null"}: ${detail}`));
         } else {
           resolve({ stdout, stderr });
         }
       }
     });
 
-    child.stdin.write(stdinCommands);
-    child.stdin.end();
+    if (child.stdin) {
+      child.stdin.on("error", () => {});
+      child.stdin.write(batchInput);
+      child.stdin.end();
+    }
   });
 }
 
@@ -322,6 +357,37 @@ function extractJsonPayload(rawOutput) {
   return null;
 }
 
+async function probeTipHeightFromLightwalletd(network, serverUrl) {
+  const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), `zingo-tip-${network}-`));
+  try {
+    const out = await runZingoCli(
+      ["--chain", network, "--server", serverUrl, "--data-dir", probeDir, "--nosync"],
+      {
+        stdinCommands: "info\nheight\nquit\n",
+        timeoutMs: Math.min(20_000, COMMAND_TIMEOUT_MS),
+        network,
+      }
+    );
+    const parsed = extractJsonPayload(out.stdout);
+    const height = parseBlockHeight(parsed, out.stdout);
+    if (height && height > 1000) {
+      return String(Math.max(1, height - 200));
+    }
+    return null;
+  } catch (err) {
+    if (isGrpcTransportError(err)) {
+      throw err;
+    }
+    return null;
+  } finally {
+    try {
+      fs.rmSync(probeDir, { recursive: true, force: true });
+    } catch {
+      // Ignore temp probe cleanup errors
+    }
+  }
+}
+
 async function ensureWalletInitialized(network) {
   const cfg = getNetworkConfig(network);
   fs.mkdirSync(cfg.dataDir, { recursive: true });
@@ -348,39 +414,43 @@ async function ensureWalletInitialized(network) {
       const serverUrl = getNetworkConfig(network).server;
       walletCache[network].lightwalletdUrl = serverUrl;
       const attemptBaseArgs = buildBaseArgs(serverUrl);
-      const initArgs = ["--nosync", ...attemptBaseArgs];
-      if (cfg.birthday) {
-        initArgs.push("--birthday", cfg.birthday);
-      }
       const childEnv = { ...process.env, ZINGO_SEED: cfg.seed };
+
       try {
-        await runZingoCli([...initArgs, "addresses"], { env: childEnv });
-        lastErr = null;
-        break;
-      } catch (err1) {
+        // Preserve explicitly configured ZCASH_*_VAULT_BIRTHDAY verbatim; only query tip if unset
+        const initialBirthday =
+          cfg.birthday || (await probeTipHeightFromLightwalletd(network, serverUrl));
+        const birthdayArgs = initialBirthday ? ["--birthday", initialBirthday] : [];
+
         try {
-          await runZingoCli(
-            [
-              ...attemptBaseArgs,
-              "--nosync",
-              "--seed",
-              cfg.seed,
-              ...(cfg.birthday ? ["--birthday", cfg.birthday] : []),
-            ],
-            { stdinCommands: "save\nquit\n" }
-          );
+          await runZingoCli(["--nosync", ...attemptBaseArgs, ...birthdayArgs], {
+            env: childEnv,
+            stdinCommands: "addresses\nsave\nquit\n",
+            network,
+          });
           lastErr = null;
           break;
-        } catch (err2) {
-          lastErr = err2 || err1;
-          if (!isGrpcTransportError(lastErr) || attempt === candidates.length - 1) {
-            throw lastErr;
+        } catch (err1) {
+          try {
+            await runZingoCli(
+              [...attemptBaseArgs, "--nosync", "--seed", cfg.seed, ...birthdayArgs],
+              { stdinCommands: "save\nquit\n", network }
+            );
+            lastErr = null;
+            break;
+          } catch (err2) {
+            throw err2 || err1;
           }
-          const nextUrl = rotateLightwalletdServer(network);
-          console.warn(
-            `[trustpay-shielded-relayer] ${network} init gRPC error on ${serverUrl}; rotating to ${nextUrl}`
-          );
         }
+      } catch (err) {
+        lastErr = err;
+        if (!isGrpcTransportError(lastErr) || attempt === candidates.length - 1) {
+          throw lastErr;
+        }
+        const nextUrl = rotateLightwalletdServer(network);
+        console.warn(
+          `[trustpay-shielded-relayer] ${network} init gRPC error on ${serverUrl}; rotating to ${nextUrl}`
+        );
       }
     }
     if (lastErr) throw lastErr;
@@ -391,30 +461,45 @@ async function ensureWalletInitialized(network) {
   return { cfg: activeCfg, baseArgs: buildBaseArgs(activeCfg.server) };
 }
 
-async function execWalletCommand(network, commandArgs, { nosync = false, waitsync = false } = {}) {
+async function execWalletCommand(
+  network,
+  commandArgs,
+  { nosync = false, waitsync = false, includeSave = false } = {}
+) {
   const { baseArgs } = await ensureWalletInitialized(network);
   const sessionFlags = [];
   if (nosync) sessionFlags.push("--nosync");
   else if (waitsync) sessionFlags.push("--waitsync");
 
   const fullArgs = [...sessionFlags, ...baseArgs];
+  const cmdLine = commandArgs
+    .map((a) => (/[\s"\\]/.test(a) ? JSON.stringify(a) : a))
+    .join(" ");
+  const batchCommands = `${cmdLine}${includeSave ? "\nsave" : ""}\nquit\n`;
+
   try {
-    return await runZingoCli([...fullArgs, ...commandArgs]);
-  } catch (cliErr) {
-    const cmdLine = commandArgs.map((a) => (/\s/.test(a) ? JSON.stringify(a) : a)).join(" ");
+    const res = await runZingoCli(fullArgs, { stdinCommands: batchCommands, network });
+    if (/^\s*(?:unknown|unrecognized)\s+command/im.test(`${res.stdout}\n${res.stderr}`)) {
+      throw new Error(`zingo-cli rejected command '${cmdLine}': ${formatOutputSnippet(res.stdout || res.stderr)}`);
+    }
+    return res;
+  } catch (batchErr) {
     try {
-      return await runZingoCli(fullArgs, { stdinCommands: `${cmdLine}\nsave\nquit\n` });
+      return await runZingoCli([...fullArgs, ...commandArgs], {
+        stdinCommands: includeSave ? "save\nquit\n" : "quit\n",
+        network,
+      });
     } catch {
-      throw cliErr;
+      throw batchErr;
     }
   }
 }
 
 async function syncWallet(network) {
   try {
-    await execWalletCommand(network, ["sync", "run"], { waitsync: true });
+    await execWalletCommand(network, ["sync", "run"], { waitsync: true, includeSave: true });
   } catch {
-    await execWalletCommand(network, ["sync"], { waitsync: true });
+    await execWalletCommand(network, ["sync"], { waitsync: true, includeSave: true });
   }
 }
 
@@ -634,6 +719,9 @@ async function syncAndRefreshCache(network) {
   if (!cache.configured) return;
 
   cache.isSyncing = true;
+  cache.syncStartedMs = Date.now();
+  cache.syncStartedAt = new Date(cache.syncStartedMs).toISOString();
+  cache.syncDurationMs = 0;
   try {
     await enqueueNetworkTask(network, async () => {
       await ensureWalletInitialized(network);
@@ -648,6 +736,7 @@ async function syncAndRefreshCache(network) {
     cache.lastError = err instanceof Error ? err.message : String(err);
     console.warn(`[trustpay-shielded-relayer] ${network} background sync warning:`, cache.lastError);
   } finally {
+    cache.syncDurationMs = cache.syncStartedMs ? Date.now() - cache.syncStartedMs : null;
     cache.isSyncing = false;
     syncScheduled[network] = false;
   }
@@ -749,6 +838,26 @@ function checkBearerAuth(req, res, next) {
 const app = express();
 app.use(express.json({ limit: "256kb" }));
 
+function formatNetworkHealth(cache) {
+  const liveDuration =
+    cache.isSyncing && cache.syncStartedMs
+      ? Date.now() - cache.syncStartedMs
+      : cache.syncDurationMs;
+  return {
+    configured: cache.configured,
+    initialized: cache.initialized,
+    synced: cache.synced,
+    isSyncing: cache.isSyncing,
+    syncStartedAt: cache.syncStartedAt,
+    syncDurationMs: liveDuration,
+    lastSyncedAt: cache.lastSyncedAt,
+    blockHeight: cache.blockHeight,
+    lightwalletdUrl: cache.lightwalletdUrl,
+    lastError: cache.lastError,
+    lastOutputSnippet: cache.lastOutputSnippet || "",
+  };
+}
+
 // Fast < 5ms health endpoint with zero blocking zingo-cli execution
 app.get("/health", (_req, res) => {
   const configuredCaches = Object.values(walletCache).filter((c) => c.configured);
@@ -763,39 +872,24 @@ app.get("/health", (_req, res) => {
   const activeBlockHeight =
     walletCache.testnet.blockHeight ?? walletCache.mainnet.blockHeight ?? null;
 
-  const activeLightwalletdUrl =
-    walletCache.testnet.configured
-      ? walletCache.testnet.lightwalletdUrl
-      : walletCache.mainnet.lightwalletdUrl;
+  const activeCache = walletCache.testnet.configured
+    ? walletCache.testnet
+    : walletCache.mainnet;
+  const activeHealth = formatNetworkHealth(activeCache);
 
   res.json({
     ok: true,
     service: "trustpay-zcash-shielded-relayer",
     synced: allSynced,
+    syncStartedAt: activeHealth.syncStartedAt,
+    syncDurationMs: activeHealth.syncDurationMs,
     lastSyncedAt: latestSyncedAt,
     blockHeight: activeBlockHeight,
-    lightwalletdUrl: activeLightwalletdUrl,
+    lightwalletdUrl: activeHealth.lightwalletdUrl,
+    lastOutputSnippet: activeHealth.lastOutputSnippet,
     networks: {
-      testnet: {
-        configured: walletCache.testnet.configured,
-        initialized: walletCache.testnet.initialized,
-        synced: walletCache.testnet.synced,
-        isSyncing: walletCache.testnet.isSyncing,
-        lastSyncedAt: walletCache.testnet.lastSyncedAt,
-        blockHeight: walletCache.testnet.blockHeight,
-        lightwalletdUrl: walletCache.testnet.lightwalletdUrl,
-        lastError: walletCache.testnet.lastError,
-      },
-      mainnet: {
-        configured: walletCache.mainnet.configured,
-        initialized: walletCache.mainnet.initialized,
-        synced: walletCache.mainnet.synced,
-        isSyncing: walletCache.mainnet.isSyncing,
-        lastSyncedAt: walletCache.mainnet.lastSyncedAt,
-        blockHeight: walletCache.mainnet.blockHeight,
-        lightwalletdUrl: walletCache.mainnet.lightwalletdUrl,
-        lastError: walletCache.mainnet.lastError,
-      },
+      testnet: formatNetworkHealth(walletCache.testnet),
+      mainnet: formatNetworkHealth(walletCache.mainnet),
     },
   });
 });
@@ -1007,9 +1101,10 @@ async function handleRelease(req, res) {
           const sendArgs = ["send", recipient, String(payoutZats)];
           if (memoArg) sendArgs.push(memoArg);
           const { baseArgs } = await ensureWalletInitialized(network);
-          const cmdLine = sendArgs.map((a) => (/\s/.test(a) ? JSON.stringify(a) : a)).join(" ");
+          const cmdLine = sendArgs.map((a) => (/[\s"\\]/.test(a) ? JSON.stringify(a) : a)).join(" ");
           sendOut = await runZingoCli(baseArgs, {
             stdinCommands: `${cmdLine}\nconfirm\nsave\nquit\n`,
+            network,
           });
         } catch {
           throw quickErr;
