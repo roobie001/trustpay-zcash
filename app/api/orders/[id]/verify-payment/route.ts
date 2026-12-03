@@ -11,6 +11,7 @@ import {
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 interface RouteContext {
   params: Promise<{ id: string }>;
@@ -165,6 +166,22 @@ export async function GET(_request: NextRequest, { params }: RouteContext) {
     }
   }
 
+  if (shieldedMatch.syncing) {
+    return NextResponse.json(
+      {
+        success: true,
+        verified: false,
+        status: "syncing",
+        syncing: true,
+        retryAfterMs: shieldedMatch.retryAfterMs ?? 5000,
+        message: "Shielded relayer is syncing latest Zcash blocks, retrying automatically...",
+        listening: true,
+        network,
+      },
+      { status: 202, headers: { "Cache-Control": "no-store, max-age=0" } }
+    );
+  }
+
   return NextResponse.json(
     {
       success: true,
@@ -257,6 +274,21 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
   });
 
   if (!verifyResult.verified) {
+    if (verifyResult.syncing) {
+      return NextResponse.json(
+        {
+          success: false,
+          verified: false,
+          status: "syncing",
+          syncing: true,
+          retryAfterMs: verifyResult.retryAfterMs ?? 5000,
+          message: "Shielded relayer is syncing latest Zcash blocks, retrying automatically...",
+          error: "Shielded relayer is syncing latest Zcash blocks, retrying automatically...",
+        },
+        { status: 202 }
+      );
+    }
+
     return NextResponse.json(
       {
         success: false,

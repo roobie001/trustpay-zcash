@@ -129,6 +129,48 @@ export function PayClient({ initialOrder }: PayClientProps) {
     };
   }, [order.id]);
 
+  // Auto-detection polling against verify-payment every 8s when awaiting deposit outside modal
+  useEffect(() => {
+    if (order.status !== "PENDING_PAYMENT" || checkoutOpen) return;
+    let active = true;
+
+    async function pollVerifyDeposit() {
+      try {
+        const res = await fetch(`/api/orders/${encodeURIComponent(order.id)}/verify-payment`, {
+          cache: "no-store",
+          headers: { "Cache-Control": "no-cache" },
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          verified?: boolean;
+          txid?: string;
+          status?: EscrowOrder["status"] | "syncing";
+        };
+        if (active && data.verified && data.txid) {
+          setTxid(data.txid);
+          setAwaitingConfirmation(false);
+          setToastVerified(true);
+          setOrder((prev) => ({
+            ...prev,
+            status: "HELD_IN_ESCROW",
+            deposit_txid: data.txid!,
+            fund_txid: data.txid!,
+          }));
+        }
+      } catch {
+        // Retry on next 8s tick
+      }
+    }
+
+    const interval = window.setInterval(() => {
+      void pollVerifyDeposit();
+    }, 8000);
+
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+    };
+  }, [order.id, order.status, checkoutOpen]);
+
   async function handlePay(event: FormEvent) {
     event.preventDefault();
     if (!order) return;

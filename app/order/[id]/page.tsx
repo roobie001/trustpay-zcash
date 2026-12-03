@@ -350,7 +350,21 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ txid }),
       });
-      const data = (await response.json()) as { success?: boolean; txid?: string; error?: string };
+      const data = (await response.json().catch(() => ({}))) as {
+        success?: boolean;
+        txid?: string;
+        syncing?: boolean;
+        status?: string;
+        message?: string;
+        error?: string;
+      };
+      if (response.status === 202 || data.syncing || data.status === "syncing") {
+        setManualError(
+          data.message ||
+            "Shielded relayer is syncing latest Zcash blocks, retrying automatically..."
+        );
+        return;
+      }
       if (!response.ok || !data.success) {
         throw new Error(data.error ?? "Unable to verify this payment ID.");
       }

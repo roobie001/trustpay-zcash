@@ -28,17 +28,52 @@ const EXPLORER_BASES = {
 };
 
 const COMMAND_TIMEOUT_MS = Number(process.env.ZINGO_CMD_TIMEOUT_MS || 180_000);
+const SYNC_INTERVAL_MS = Number(process.env.ZINGO_SYNC_INTERVAL_MS || 15_000);
 const ZIP317_FEE_ZATOSHIS = Number(process.env.ZCASH_MINER_FEE_ZATOSHIS || 10_000);
 
-// Per-network mutex queue so concurrent HTTP requests never collide on wallet files
+// Per-network mutex queue so two zingo-cli processes NEVER run concurrently on the same data dir
 const networkQueues = {
   testnet: Promise.resolve(),
   mainnet: Promise.resolve(),
 };
 
-const initializedNetworks = {
+const syncScheduled = {
   testnet: false,
   mainnet: false,
+};
+
+function createEmptyCache(network) {
+  const seedEnv =
+    network === "testnet"
+      ? process.env.ZCASH_TESTNET_VAULT_SEED
+      : process.env.ZCASH_MAINNET_VAULT_SEED;
+  return {
+    configured: Boolean(seedEnv && seedEnv.trim()),
+    initialized: false,
+    synced: false,
+    isSyncing: false,
+    lastSyncedAt: null,
+    lastSyncedMs: 0,
+    blockHeight: null,
+    lastError: null,
+    addresses: {
+      unifiedAddress: null,
+      saplingAddress: null,
+      transparentAddress: null,
+    },
+    balances: {
+      spendableShieldedZatoshis: 0,
+      totalShieldedZatoshis: 0,
+      spendableTransparentZatoshis: 0,
+      raw: {},
+    },
+    transactions: [],
+  };
+}
+
+const walletCache = {
+  testnet: createEmptyCache("testnet"),
+  mainnet: createEmptyCache("mainnet"),
 };
 
 function enqueueNetworkTask(network, fn) {
@@ -111,13 +146,13 @@ function hasPersistedWallet(dataDir) {
   }
 }
 
-function runZingoCli(args, { stdinCommands, timeoutMs = COMMAND_TIMEOUT_MS } = {}) {
+function runZingoCli(args, { stdinCommands, timeoutMs = COMMAND_TIMEOUT_MS, env = process.env } = {}) {
   return new Promise((resolve, reject) => {
     if (!stdinCommands) {
       execFile(
         ZINGO_BIN,
         args,
-        { maxBuffer: 16 * 1024 * 1024, timeout: timeoutMs },
+        { maxBuffer: 16 * 1024 * 1024, timeout: timeoutMs, env },
         (error, stdout, stderr) => {
           if (error) {
             return reject(
@@ -132,7 +167,7 @@ function runZingoCli(args, { stdinCommands, timeoutMs = COMMAND_TIMEOUT_MS } = {
       return;
     }
 
-    const child = spawn(ZINGO_BIN, args, { stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(ZINGO_BIN, args, { stdio: ["pipe", "pipe", "pipe"], env });
     let stdout = "";
     let stderr = "";
     let finished = false;
@@ -228,30 +263,37 @@ async function ensureWalletInitialized(network) {
         `Wallet for ${network} is not initialized and ZCASH_${network.toUpperCase()}_VAULT_SEED is missing.`
       );
     }
-    const initArgs = [...baseArgs, "--seed", cfg.seed];
+    const initArgs = ["--nosync", ...baseArgs];
     if (cfg.birthday) {
       initArgs.push("--birthday", cfg.birthday);
     }
+    const childEnv = { ...process.env, ZINGO_SEED: cfg.seed };
     try {
-      await runZingoCli([...initArgs, "balance"]);
+      await runZingoCli([...initArgs, "addresses"], { env: childEnv });
     } catch {
-      await runZingoCli(initArgs, { stdinCommands: "save\nquit\n" });
+      await runZingoCli([...baseArgs, "--nosync", "--seed", cfg.seed, ...(cfg.birthday ? ["--birthday", cfg.birthday] : [])], {
+        stdinCommands: "save\nquit\n",
+      });
     }
   }
 
-  initializedNetworks[network] = true;
+  walletCache[network].initialized = true;
   return { cfg, baseArgs };
 }
 
-async function execWalletCommand(network, commandArgs) {
+async function execWalletCommand(network, commandArgs, { nosync = false, waitsync = false } = {}) {
   const { baseArgs } = await ensureWalletInitialized(network);
+  const sessionFlags = [];
+  if (nosync) sessionFlags.push("--nosync");
+  else if (waitsync) sessionFlags.push("--waitsync");
+
+  const fullArgs = [...sessionFlags, ...baseArgs];
   try {
-    return await runZingoCli([...baseArgs, ...commandArgs]);
+    return await runZingoCli([...fullArgs, ...commandArgs]);
   } catch (cliErr) {
-    // Fallback to stdin interactive mode if CLI single-shot flags differ on a zingo-cli build
     const cmdLine = commandArgs.map((a) => (/\s/.test(a) ? JSON.stringify(a) : a)).join(" ");
     try {
-      return await runZingoCli(baseArgs, { stdinCommands: `${cmdLine}\nsave\nquit\n` });
+      return await runZingoCli(fullArgs, { stdinCommands: `${cmdLine}\nsave\nquit\n` });
     } catch {
       throw cliErr;
     }
@@ -260,9 +302,9 @@ async function execWalletCommand(network, commandArgs) {
 
 async function syncWallet(network) {
   try {
-    await execWalletCommand(network, ["sync", "run"]);
+    await execWalletCommand(network, ["sync", "run"], { waitsync: true });
   } catch {
-    await execWalletCommand(network, ["sync"]);
+    await execWalletCommand(network, ["sync"], { waitsync: true });
   }
 }
 
@@ -391,6 +433,163 @@ function normalizeTransactions(parsed) {
   return [];
 }
 
+function parseBlockHeight(parsed, rawStdout) {
+  if (typeof parsed === "number" && Number.isFinite(parsed) && parsed > 0) {
+    return parsed;
+  }
+  if (parsed && typeof parsed === "object") {
+    const candidate =
+      parsed.height ??
+      parsed.block_height ??
+      parsed.latest_block_height ??
+      parsed.synced_to_height ??
+      parsed.scan_targets?.end_height;
+    if (typeof candidate === "number" && Number.isFinite(candidate) && candidate > 0) {
+      return candidate;
+    }
+  }
+  const match = rawStdout.match(/"(?:height|block_height|latest_block_height)"\s*:\s*(\d+)/i);
+  return match ? Number(match[1]) : null;
+}
+
+async function readWalletStateIntoCache(network) {
+  const cache = walletCache[network];
+
+  if (!cache.addresses.unifiedAddress) {
+    const addrOut = await execWalletCommand(network, ["addresses"], { nosync: true });
+    cache.addresses = parseAddresses(extractJsonPayload(addrOut.stdout), addrOut.stdout, network);
+  }
+
+  const balOut = await execWalletCommand(network, ["balance"], { nosync: true });
+  cache.balances = parseBalances(extractJsonPayload(balOut.stdout));
+
+  let entries = [];
+  for (const cmd of [["summaries"], ["list"], ["notes"]]) {
+    try {
+      const out = await execWalletCommand(network, cmd, { nosync: true });
+      const parsed = extractJsonPayload(out.stdout);
+      const items = normalizeTransactions(parsed);
+      if (items.length > 0) {
+        entries = items;
+        break;
+      }
+    } catch {
+      // Try next command supported by this zingo-cli version
+    }
+  }
+  cache.transactions = entries;
+
+  for (const hCmd of [["height"], ["sync", "status"]]) {
+    try {
+      const out = await execWalletCommand(network, hCmd, { nosync: true });
+      const h = parseBlockHeight(extractJsonPayload(out.stdout), out.stdout);
+      if (h) {
+        cache.blockHeight = h;
+        break;
+      }
+    } catch {
+      // Ignore if unsupported
+    }
+  }
+}
+
+async function syncAndRefreshCache(network) {
+  const cache = walletCache[network];
+  if (!cache.configured) return;
+
+  cache.isSyncing = true;
+  try {
+    await enqueueNetworkTask(network, async () => {
+      await ensureWalletInitialized(network);
+      await syncWallet(network);
+      await readWalletStateIntoCache(network);
+      cache.synced = true;
+      cache.lastSyncedAt = new Date().toISOString();
+      cache.lastSyncedMs = Date.now();
+      cache.lastError = null;
+    });
+  } catch (err) {
+    cache.lastError = err instanceof Error ? err.message : String(err);
+    console.warn(`[trustpay-shielded-relayer] ${network} background sync warning:`, cache.lastError);
+  } finally {
+    cache.isSyncing = false;
+    syncScheduled[network] = false;
+  }
+}
+
+function triggerBackgroundSync(network) {
+  const cache = walletCache[network];
+  if (!cache?.configured || cache.isSyncing || syncScheduled[network]) {
+    return;
+  }
+  syncScheduled[network] = true;
+  void syncAndRefreshCache(network);
+}
+
+function findMatchingDepositInCache(network, { expectedZats, cleanTxid, expectedMemo, tolerance, minConfirmations }) {
+  const cache = walletCache[network];
+  for (const entry of cache.transactions) {
+    const entryTxid = String(entry.txid || entry.transaction_id || "").toLowerCase();
+    const kind = String(entry.kind || entry.tx_type || "").toLowerCase();
+    if (kind && /sent|outgoing/.test(kind)) continue;
+
+    const valueZats = Number(
+      entry.value ??
+        entry.amount ??
+        entry.received_amount ??
+        entry.orchard_value ??
+        entry.sapling_value ??
+        0
+    );
+    const confirmations = Number(
+      entry.confirmations ?? (entry.unconfirmed === true || entry.status === "pending" ? 0 : 1)
+    );
+    const entryMemos = Array.isArray(entry.memos)
+      ? entry.memos.map(String).join(" ")
+      : String(entry.memo || "");
+
+    if (cleanTxid && entryTxid !== cleanTxid) continue;
+    if (expectedMemo && !cleanTxid && !entryMemos.includes(String(expectedMemo))) continue;
+
+    if (expectedZats > 0 && valueZats < expectedZats - tolerance) {
+      if (cleanTxid) {
+        return {
+          verified: false,
+          found: true,
+          txid: entryTxid,
+          receivedZatoshis: valueZats,
+          confirmations,
+          error: `Underpaid shielded deposit: received ${valueZats} zatoshis, expected ${expectedZats} zatoshis.`,
+        };
+      }
+      continue;
+    }
+
+    if (confirmations < minConfirmations) {
+      return {
+        verified: false,
+        found: true,
+        txid: entryTxid,
+        receivedZatoshis: valueZats,
+        confirmations,
+        error: `Deposit seen (${confirmations}/${minConfirmations} confirmations).`,
+      };
+    }
+
+    if (entryTxid) {
+      return {
+        verified: true,
+        found: true,
+        txid: entryTxid,
+        receivedZatoshis: valueZats,
+        confirmations,
+        network,
+      };
+    }
+  }
+  return null;
+}
+
 function checkBearerAuth(req, res, next) {
   if (!RELAYER_TOKEN) {
     return res.status(500).json({
@@ -414,18 +613,44 @@ function checkBearerAuth(req, res, next) {
 const app = express();
 app.use(express.json({ limit: "256kb" }));
 
+// Fast < 5ms health endpoint with zero blocking zingo-cli execution
 app.get("/health", (_req, res) => {
+  const configuredCaches = Object.values(walletCache).filter((c) => c.configured);
+  const allSynced =
+    configuredCaches.length > 0 && configuredCaches.every((c) => c.synced);
+  const latestSyncedAt =
+    configuredCaches
+      .map((c) => c.lastSyncedAt)
+      .filter(Boolean)
+      .sort()
+      .pop() || null;
+  const activeBlockHeight =
+    walletCache.testnet.blockHeight ?? walletCache.mainnet.blockHeight ?? null;
+
   res.json({
     ok: true,
     service: "trustpay-zcash-shielded-relayer",
+    synced: allSynced,
+    lastSyncedAt: latestSyncedAt,
+    blockHeight: activeBlockHeight,
     networks: {
       testnet: {
-        configured: Boolean(process.env.ZCASH_TESTNET_VAULT_SEED?.trim()),
-        initialized: initializedNetworks.testnet,
+        configured: walletCache.testnet.configured,
+        initialized: walletCache.testnet.initialized,
+        synced: walletCache.testnet.synced,
+        isSyncing: walletCache.testnet.isSyncing,
+        lastSyncedAt: walletCache.testnet.lastSyncedAt,
+        blockHeight: walletCache.testnet.blockHeight,
+        lastError: walletCache.testnet.lastError,
       },
       mainnet: {
-        configured: Boolean(process.env.ZCASH_MAINNET_VAULT_SEED?.trim()),
-        initialized: initializedNetworks.mainnet,
+        configured: walletCache.mainnet.configured,
+        initialized: walletCache.mainnet.initialized,
+        synced: walletCache.mainnet.synced,
+        isSyncing: walletCache.mainnet.isSyncing,
+        lastSyncedAt: walletCache.mainnet.lastSyncedAt,
+        blockHeight: walletCache.mainnet.blockHeight,
+        lastError: walletCache.mainnet.lastError,
       },
     },
   });
@@ -433,25 +658,52 @@ app.get("/health", (_req, res) => {
 
 app.use("/api", checkBearerAuth);
 
+// Fast cached vault info (< 5ms once initialized)
 app.get("/api/vault-info", async (req, res) => {
   const network = req.query.network === "mainnet" ? "mainnet" : "testnet";
+  const cache = walletCache[network];
+
+  if (!cache.configured) {
+    return res.status(400).json({
+      success: false,
+      error: `ZCASH_${network.toUpperCase()}_VAULT_SEED is not configured on the relayer.`,
+    });
+  }
+
+  if (Date.now() - cache.lastSyncedMs > SYNC_INTERVAL_MS) {
+    triggerBackgroundSync(network);
+  }
+
+  if (cache.addresses.unifiedAddress) {
+    return res.json({
+      success: true,
+      network,
+      synced: cache.synced,
+      isSyncing: cache.isSyncing,
+      lastSyncedAt: cache.lastSyncedAt,
+      blockHeight: cache.blockHeight,
+      ...cache.addresses,
+      ...cache.balances,
+    });
+  }
+
+  // First boot: quickly read address without blocking on full chain sync
   try {
     const result = await enqueueNetworkTask(network, async () => {
-      await syncWallet(network);
-      const addrOut = await execWalletCommand(network, ["addresses"]);
-      const balOut = await execWalletCommand(network, ["balance"]);
-      const addresses = parseAddresses(
-        extractJsonPayload(addrOut.stdout),
-        addrOut.stdout,
-        network
-      );
-      const balances = parseBalances(extractJsonPayload(balOut.stdout));
-
+      await ensureWalletInitialized(network);
+      if (!cache.addresses.unifiedAddress) {
+        const addrOut = await execWalletCommand(network, ["addresses"], { nosync: true });
+        cache.addresses = parseAddresses(extractJsonPayload(addrOut.stdout), addrOut.stdout, network);
+      }
       return {
         success: true,
         network,
-        ...addresses,
-        ...balances,
+        synced: cache.synced,
+        isSyncing: cache.isSyncing,
+        lastSyncedAt: cache.lastSyncedAt,
+        blockHeight: cache.blockHeight,
+        ...cache.addresses,
+        ...cache.balances,
       };
     });
     res.json(result);
@@ -463,7 +715,8 @@ app.get("/api/vault-info", async (req, res) => {
   }
 });
 
-app.post("/api/verify-deposit", async (req, res) => {
+// Non-blocking deposit verification reading from cached background-synced wallet state (< 50ms)
+async function handleVerifyDeposit(req, res) {
   const {
     network: rawNetwork,
     expectedAmountZatoshis,
@@ -474,108 +727,80 @@ app.post("/api/verify-deposit", async (req, res) => {
   } = req.body || {};
 
   const network = rawNetwork === "mainnet" ? "mainnet" : "testnet";
+  const cache = walletCache[network];
+
+  if (!cache.configured) {
+    return res.status(400).json({
+      ok: false,
+      success: false,
+      verified: false,
+      found: false,
+      error: `ZCASH_${network.toUpperCase()}_VAULT_SEED is not configured on the relayer.`,
+    });
+  }
+
   const expectedZats = Number(expectedAmountZatoshis || 0);
   const tolerance = Math.max(0, Number(toleranceZatoshis || 0));
   const cleanTxid = typeof rawTxid === "string" && rawTxid.trim() ? rawTxid.trim().toLowerCase() : null;
 
-  try {
-    const verification = await enqueueNetworkTask(network, async () => {
-      await syncWallet(network);
+  // Refresh in background if cache is older than 15 seconds (never block the HTTP response)
+  if (!cache.synced || Date.now() - cache.lastSyncedMs > SYNC_INTERVAL_MS) {
+    triggerBackgroundSync(network);
+  }
 
-      // Query summaries / list / notes from zingo-cli
-      let entries = [];
-      for (const cmd of [["summaries"], ["list"], ["notes"]]) {
-        try {
-          const out = await execWalletCommand(network, cmd);
-          const parsed = extractJsonPayload(out.stdout);
-          const items = normalizeTransactions(parsed);
-          if (items.length > 0) {
-            entries = items;
-            break;
-          }
-        } catch {
-          // Try next command supported by this zingo-cli version
-        }
-      }
+  const match = findMatchingDepositInCache(network, {
+    expectedZats,
+    cleanTxid,
+    expectedMemo,
+    tolerance,
+    minConfirmations,
+  });
 
-      for (const entry of entries) {
-        const entryTxid = String(entry.txid || entry.transaction_id || "").toLowerCase();
-        const kind = String(entry.kind || entry.tx_type || "").toLowerCase();
-        if (kind && /sent|outgoing/.test(kind)) continue;
-
-        const valueZats = Number(
-          entry.value ??
-            entry.amount ??
-            entry.received_amount ??
-            entry.orchard_value ??
-            entry.sapling_value ??
-            0
-        );
-        const confirmations = Number(
-          entry.confirmations ?? (entry.unconfirmed === true || entry.status === "pending" ? 0 : 1)
-        );
-        const entryMemos = Array.isArray(entry.memos)
-          ? entry.memos.map(String).join(" ")
-          : String(entry.memo || "");
-
-        if (cleanTxid && entryTxid !== cleanTxid) continue;
-        if (expectedMemo && !cleanTxid && !entryMemos.includes(String(expectedMemo))) continue;
-
-        if (expectedZats > 0 && valueZats < expectedZats - tolerance) {
-          if (cleanTxid) {
-            return {
-              verified: false,
-              txid: entryTxid,
-              receivedZatoshis: valueZats,
-              confirmations,
-              error: `Underpaid shielded deposit: received ${valueZats} zatoshis, expected ${expectedZats} zatoshis.`,
-            };
-          }
-          continue;
-        }
-
-        if (confirmations < minConfirmations) {
-          return {
-            verified: false,
-            txid: entryTxid,
-            receivedZatoshis: valueZats,
-            confirmations,
-            error: `Deposit seen (${confirmations}/${minConfirmations} confirmations).`,
-          };
-        }
-
-        if (entryTxid) {
-          return {
-            verified: true,
-            txid: entryTxid,
-            receivedZatoshis: valueZats,
-            confirmations,
-            network,
-          };
-        }
-      }
-
-      return {
-        verified: false,
-        confirmations: 0,
-        network,
-        error: cleanTxid
-          ? `Shielded transaction ${cleanTxid.slice(0, 12)}… was not received by the ${network} Escrow Vault.`
-          : "No matching incoming shielded deposit detected yet.",
-      };
-    });
-
-    res.json({ success: true, ...verification });
-  } catch (err) {
-    res.status(502).json({
-      success: false,
-      verified: false,
-      error: err instanceof Error ? err.message : String(err),
+  if (match) {
+    return res.json({
+      ok: true,
+      success: true,
+      ...match,
+      syncing: cache.isSyncing,
+      lastSyncedAt: cache.lastSyncedAt,
+      blockHeight: cache.blockHeight,
     });
   }
-});
 
-app.post("/api/release", async (req, res) => {
+  // Relayer still doing initial startup sync (or currently syncing with empty/unmatched cache)
+  if (!cache.synced || cache.isSyncing) {
+    return res.json({
+      ok: true,
+      success: true,
+      verified: false,
+      found: false,
+      syncing: true,
+      retryAfterMs: 5000,
+      network,
+      lastSyncedAt: cache.lastSyncedAt,
+      blockHeight: cache.blockHeight,
+    });
+  }
+
+  return res.json({
+    ok: true,
+    success: true,
+    verified: false,
+    found: false,
+    syncing: false,
+    network,
+    lastSyncedAt: cache.lastSyncedAt,
+    blockHeight: cache.blockHeight,
+    error: cleanTxid
+      ? `Shielded transaction ${cleanTxid.slice(0, 12)}… was not received by the ${network} Escrow Vault.`
+      : "No matching incoming shielded deposit detected yet.",
+  });
+}
+
+app.post("/api/verify-deposit", handleVerifyDeposit);
+app.post("/verify-deposit", checkBearerAuth, handleVerifyDeposit);
+
+async function handleRelease(req, res) {
   const { network: rawNetwork, orderId, toAddress, amountZatoshis, memo } = req.body || {};
   const network = rawNetwork === "mainnet" ? "mainnet" : rawNetwork === "testnet" ? "testnet" : null;
 
@@ -602,17 +827,17 @@ app.post("/api/release", async (req, res) => {
   try {
     const result = await enqueueNetworkTask(network, async () => {
       await syncWallet(network);
+      await readWalletStateIntoCache(network);
 
-      const balOut = await execWalletCommand(network, ["balance"]);
-      const balances = parseBalances(extractJsonPayload(balOut.stdout));
+      const balances = walletCache[network].balances;
       const spendableTotal =
         balances.spendableShieldedZatoshis + balances.spendableTransparentZatoshis;
 
       if (balances.spendableShieldedZatoshis < payoutZats + ZIP317_FEE_ZATOSHIS) {
         if (spendableTotal >= payoutZats + ZIP317_FEE_ZATOSHIS) {
-          // Shield any transparent balance before sending
-          await execWalletCommand(network, ["shield", "all"]);
+          await execWalletCommand(network, ["shield", "all"], { waitsync: true });
           await syncWallet(network);
+          await readWalletStateIntoCache(network);
         } else {
           throw new Error(
             `Insufficient spendable shielded balance on ${network}: need ${payoutZats + ZIP317_FEE_ZATOSHIS} zatoshis, have ${balances.spendableShieldedZatoshis} shielded zatoshis.`
@@ -634,7 +859,6 @@ app.post("/api/release", async (req, res) => {
         if (memoArg) quickArgs.push(memoArg);
         sendOut = await execWalletCommand(network, quickArgs);
       } catch (quickErr) {
-        // Fallback for zingo-cli builds requiring two-step send + confirm
         try {
           const sendArgs = ["send", recipient, String(payoutZats)];
           if (memoArg) sendArgs.push(memoArg);
@@ -656,6 +880,11 @@ app.post("/api/release", async (req, res) => {
         );
       }
 
+      // Refresh cached balances after broadcast
+      await readWalletStateIntoCache(network).catch(() => {});
+      walletCache[network].lastSyncedAt = new Date().toISOString();
+      walletCache[network].lastSyncedMs = Date.now();
+
       return {
         success: true,
         txid,
@@ -673,22 +902,23 @@ app.post("/api/release", async (req, res) => {
       error: err instanceof Error ? err.message : String(err),
     });
   }
-});
+}
 
-app.listen(PORT, "0.0.0.0", async () => {
+app.post("/api/release", handleRelease);
+app.post("/release", checkBearerAuth, handleRelease);
+
+app.listen(PORT, "0.0.0.0", () => {
   console.log(`[trustpay-shielded-relayer] listening on port ${PORT}`);
+
   for (const net of ["testnet", "mainnet"]) {
-    const seed =
-      net === "testnet"
-        ? process.env.ZCASH_TESTNET_VAULT_SEED
-        : process.env.ZCASH_MAINNET_VAULT_SEED;
-    if (seed && seed.trim()) {
-      enqueueNetworkTask(net, async () => {
-        await ensureWalletInitialized(net);
-        console.log(`[trustpay-shielded-relayer] initialized ${net} vault wallet`);
-      }).catch((err) => {
-        console.warn(`[trustpay-shielded-relayer] ${net} startup init warning:`, err.message);
-      });
+    if (walletCache[net].configured) {
+      // Immediate startup sync
+      triggerBackgroundSync(net);
+
+      // Continuous 15-second background sync loop
+      setInterval(() => {
+        triggerBackgroundSync(net);
+      }, SYNC_INTERVAL_MS);
     }
   }
 });

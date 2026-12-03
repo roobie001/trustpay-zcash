@@ -23,6 +23,8 @@ export interface VerifyTxResult {
   network: ZcashNetwork;
   receivedZatoshis?: number;
   expectedZatoshis?: number;
+  syncing?: boolean;
+  retryAfterMs?: number;
   error?: string;
   source?: string;
 }
@@ -61,6 +63,8 @@ async function verifyDepositViaShieldedRelayer(params: {
   txid?: string;
   receivedZatoshis?: number;
   confirmations: number;
+  syncing?: boolean;
+  retryAfterMs?: number;
   error?: string;
 }> {
   const relayer = getShieldedRelayerConfig();
@@ -83,11 +87,14 @@ async function verifyDepositViaShieldedRelayer(params: {
         memo: params.memo,
       }),
       cache: "no-store",
-      signal: AbortSignal.timeout(30000),
+      signal: AbortSignal.timeout(25000),
     });
 
     const data = (await res.json().catch(() => ({}))) as {
       verified?: boolean;
+      found?: boolean;
+      syncing?: boolean;
+      retryAfterMs?: number;
       txid?: string;
       receivedZatoshis?: number;
       confirmations?: number;
@@ -101,6 +108,18 @@ async function verifyDepositViaShieldedRelayer(params: {
         txid: data.txid.toLowerCase(),
         receivedZatoshis: data.receivedZatoshis,
         confirmations: data.confirmations ?? 1,
+        syncing: Boolean(data.syncing),
+      };
+    }
+
+    if (data.syncing) {
+      return {
+        available: true,
+        verified: false,
+        syncing: true,
+        retryAfterMs: data.retryAfterMs ?? 5000,
+        confirmations: data.confirmations ?? 0,
+        error: "Shielded relayer is syncing latest Zcash blocks, retrying automatically...",
       };
     }
 
@@ -110,9 +129,25 @@ async function verifyDepositViaShieldedRelayer(params: {
       txid: data.txid,
       receivedZatoshis: data.receivedZatoshis,
       confirmations: data.confirmations ?? 0,
+      syncing: false,
       error: data.error,
     };
   } catch (err) {
+    const isAbortOrNetwork =
+      err instanceof Error &&
+      (err.name === "AbortError" || err.name === "TimeoutError" || /timeout|fetch|econn/i.test(err.message));
+
+    if (isAbortOrNetwork) {
+      return {
+        available: true,
+        verified: false,
+        syncing: true,
+        retryAfterMs: 5000,
+        confirmations: 0,
+        error: "Shielded relayer is syncing latest Zcash blocks, retrying automatically...",
+      };
+    }
+
     return {
       available: true,
       verified: false,
@@ -166,6 +201,19 @@ export async function verifyOnChainTx(
           network: expectedNetwork,
           receivedZatoshis: relayerResult.receivedZatoshis,
           expectedZatoshis,
+          source: "shielded-relayer",
+        };
+      }
+      // If relayer is still syncing startup blocks, surface graceful syncing status
+      if (relayerResult.syncing) {
+        return {
+          verified: false,
+          confirmations: relayerResult.confirmations,
+          network: expectedNetwork,
+          syncing: true,
+          retryAfterMs: relayerResult.retryAfterMs ?? 5000,
+          expectedZatoshis,
+          error: "Shielded relayer is syncing latest Zcash blocks, retrying automatically...",
           source: "shielded-relayer",
         };
       }
@@ -342,7 +390,14 @@ export async function scanShieldedRelayerForOrder(
   expectedAmountZec: number,
   network: ZcashNetwork,
   claimedTxids: Set<string>
-): Promise<{ found: boolean; txid?: string; confirmations?: number; receivedZatoshis?: number }> {
+): Promise<{
+  found: boolean;
+  syncing?: boolean;
+  retryAfterMs?: number;
+  txid?: string;
+  confirmations?: number;
+  receivedZatoshis?: number;
+}> {
   const tolerance = getDefaultDepositTolerance();
 
   // First try memo-matched scan (`trustpay:<orderId>`)
@@ -379,6 +434,14 @@ export async function scanShieldedRelayerForOrder(
         txid: amountMatch.txid.toLowerCase(),
         confirmations: amountMatch.confirmations,
         receivedZatoshis: amountMatch.receivedZatoshis,
+      };
+    }
+
+    if (memoMatch.syncing || amountMatch.syncing) {
+      return {
+        found: false,
+        syncing: true,
+        retryAfterMs: amountMatch.retryAfterMs ?? memoMatch.retryAfterMs ?? 5000,
       };
     }
   }

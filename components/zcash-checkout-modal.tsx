@@ -45,6 +45,8 @@ export function ZcashCheckoutModal({
   const [pasteTxid, setPasteTxid] = useState("");
   const [verifyingTxid, setVerifyingTxid] = useState(false);
   const [verifyError, setVerifyError] = useState<string | null>(null);
+  const [relayerSyncing, setRelayerSyncing] = useState(false);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
 
   const isTestnet = isTestnetZcashAddress(order.escrow_vault_address);
   const wallet = useZcashWallet();
@@ -80,7 +82,7 @@ export function ZcashCheckoutModal({
     return () => document.removeEventListener("keydown", closeOnEscape);
   }, [onClose, open]);
 
-  // Live On-Chain Polling: poll /api/orders/[id]/verify-payment every 4 seconds while open
+  // Live On-Chain Polling: poll /api/orders/[id]/verify-payment every 8 seconds while open
   useEffect(() => {
     if (!open) return;
     let active = true;
@@ -91,23 +93,40 @@ export function ZcashCheckoutModal({
           cache: "no-store",
           headers: { "Cache-Control": "no-cache" },
         });
-        if (!res.ok) return;
-        const data = (await res.json()) as {
+        const data = (await res.json().catch(() => ({}))) as {
           verified?: boolean;
           txid?: string;
           status?: string;
+          syncing?: boolean;
+          message?: string;
         };
-        if (active && data.verified && data.txid) {
+        if (!active) return;
+
+        if (data.verified && data.txid) {
+          setRelayerSyncing(false);
+          setSyncNotice(null);
           onPaymentSubmitted(data.txid);
+          return;
+        }
+
+        if (res.status === 202 || data.syncing || data.status === "syncing") {
+          setRelayerSyncing(true);
+          setSyncNotice(
+            data.message || "Shielded relayer is syncing latest Zcash blocks, retrying automatically..."
+          );
+        } else {
+          setRelayerSyncing(false);
+          setSyncNotice(null);
         }
       } catch {
-        // Continue polling
+        // Continue polling on transient network errors
       }
     }
 
+    void pollVerification();
     const interval = window.setInterval(() => {
       void pollVerification();
-    }, 4000);
+    }, 8000);
 
     return () => {
       active = false;
@@ -180,17 +199,31 @@ export function ZcashCheckoutModal({
         body: JSON.stringify({ txid: cleanTxid }),
       });
 
-      const data = (await response.json()) as {
+      const data = (await response.json().catch(() => ({}))) as {
         success?: boolean;
         verified?: boolean;
+        syncing?: boolean;
+        status?: string;
         txid?: string;
+        message?: string;
         error?: string;
       };
+
+      if (response.status === 202 || data.syncing || data.status === "syncing") {
+        setRelayerSyncing(true);
+        setSyncNotice(
+          data.message ||
+            "Shielded relayer is syncing latest Zcash blocks, retrying automatically..."
+        );
+        return;
+      }
 
       if (!response.ok || !data.success || !data.txid) {
         throw new Error(data.error || "Unable to verify transaction on-chain.");
       }
 
+      setRelayerSyncing(false);
+      setSyncNotice(null);
       onPaymentSubmitted(data.txid);
     } catch (err) {
       setVerifyError(err instanceof Error ? err.message : "Verification failed.");
@@ -298,11 +331,15 @@ export function ZcashCheckoutModal({
 
             {/* Live Listening Indicator */}
             <div className="mt-4 flex items-center justify-center gap-2.5 rounded-xl border border-slate-800 bg-[#030712] py-2.5 px-3.5 text-xs text-slate-300">
-              <span className="relative flex h-2.5 w-2.5">
+              <span className="relative flex h-2.5 w-2.5 shrink-0">
                 <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-amber-400 opacity-75" />
                 <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-amber-500" />
               </span>
-              <span>Listening for on-chain deposit on {isTestnet ? "TAZ Testnet" : "ZEC Mainnet"}…</span>
+              <span>
+                {relayerSyncing
+                  ? syncNotice || "Shielded relayer is syncing latest Zcash blocks, retrying automatically…"
+                  : `Listening for on-chain deposit on ${isTestnet ? "TAZ Testnet" : "ZEC Mainnet"}…`}
+              </span>
             </div>
 
             {/* Paste TxID Verification Section */}
@@ -332,6 +369,9 @@ export function ZcashCheckoutModal({
                   {verifyingTxid ? <Loader2 className="h-4 w-4 animate-spin" /> : "Verify On-Chain"}
                 </button>
               </div>
+              {syncNotice && !verifyError && (
+                <p className="mt-2 text-xs text-amber-300 leading-relaxed">{syncNotice}</p>
+              )}
               {verifyError && (
                 <p className="mt-2 text-xs text-red-400 leading-relaxed">{verifyError}</p>
               )}
@@ -382,6 +422,9 @@ export function ZcashCheckoutModal({
                 {verifyingTxid ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldCheck className="h-4 w-4" />}
                 Verify On-Chain Deposit
               </button>
+              {syncNotice && !verifyError && (
+                <p className="text-xs text-amber-300">{syncNotice}</p>
+              )}
               {verifyError && (
                 <p className="text-xs text-red-400">{verifyError}</p>
               )}
