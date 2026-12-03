@@ -341,10 +341,157 @@ function stripAnsiAndControl(text) {
     .replace(/\r+/g, "\n");
 }
 
-function formatOutputSnippet(rawOutput) {
-  const clean = stripAnsiAndControl(rawOutput).trim();
+function redactStringPatterns(str) {
+  let out = String(str || "");
+  if (!out) return out;
+
+  // Dynamically scrub configured vault seed phrases and bearer token if they appear anywhere
+  const secretSeeds = [
+    process.env.ZCASH_TESTNET_VAULT_SEED,
+    process.env.ZCASH_MAINNET_VAULT_SEED,
+    process.env.ZINGO_SEED,
+  ];
+  for (const rawSeed of secretSeeds) {
+    const trimmed = typeof rawSeed === "string" ? rawSeed.trim() : "";
+    if (trimmed.length >= 16) {
+      out = out.split(trimmed).join("[REDACTED_SEED]");
+    }
+  }
+  if (RELAYER_TOKEN && RELAYER_TOKEN.length >= 6) {
+    out = out.split(RELAYER_TOKEN).join("[REDACTED_TOKEN]");
+  }
+
+  // CLI seed arguments (quoted, multi-word mnemonic, or single token)
+  out = out.replace(
+    /--seed(?:\s*=\s*|\s+)(?:"[^"]*"|'[^']*'|\S+(?:\s+\S+){11,23}|\S+)/gi,
+    "--seed [REDACTED_SEED]"
+  );
+
+  // Environment-style seed or token assignments
+  out = out.replace(
+    /\b(ZINGO_SEED|ZCASH_(?:TESTNET|MAINNET)_VAULT_SEED|ZCASH_SHIELDED_RELAYER_TOKEN|RELAYER_TOKEN)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\r\n,;]+)/gi,
+    "$1=[REDACTED]"
+  );
+
+  // Authorization / Bearer tokens
+  out = out.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [REDACTED]");
+
+  // Unified & Sapling viewing keys (Zcash uview/uivk/zxviews encodings)
+  out = out.replace(
+    /\b(?:uview(?:test)?1|uivk(?:test)?1|zxviews|zxviewtestsapling)[a-z0-9]{20,}\b/gi,
+    "[REDACTED_VIEWING_KEY]"
+  );
+
+  // Extended spend/private keys
+  out = out.replace(
+    /\bsecret-extended-key-(?:main|test)[a-z0-9]{20,}\b/gi,
+    "[REDACTED_PRIVATE_KEY]"
+  );
+
+  // Labeled private keys, viewing keys, mnemonics, seeds
+  out = out.replace(
+    /\b(viewing_?key|ufvk|uivk|fvk|ivk|ovk|spend(?:ing)?_?key|extsk|private_?key|secret_?key|mnemonic|seed(?:_?phrase)?)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)/gi,
+    "$1=[REDACTED]"
+  );
+
+  // Plaintext memo fields (handles JSON, truncated JSON fragments, and key=value text)
+  out = out.replace(
+    /"?memos?"?\s*:\s*(?:\[[^\]]*\]?|"(?:\\.|[^"\\])*"?)/gi,
+    "\"memo\":\"[REDACTED]\""
+  );
+  out = out.replace(/\bmemo\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\r\n,;}\]]+)/gi, "memo=[REDACTED]");
+
+  return out;
+}
+
+const SENSITIVE_DIAGNOSTIC_KEYS = new Set([
+  "memo",
+  "memos",
+  "seed",
+  "seedphrase",
+  "mnemonic",
+  "phrase",
+  "viewingkey",
+  "ufvk",
+  "uivk",
+  "uview",
+  "fvk",
+  "ivk",
+  "ovk",
+  "spendkey",
+  "spendingkey",
+  "extsk",
+  "privatekey",
+  "secret",
+  "secretkey",
+  "wif",
+  "zkey",
+  "token",
+  "bearertoken",
+  "authorization",
+]);
+
+function sanitizeDiagnosticJsonValue(val) {
+  if (val === null || val === undefined) return val;
+  if (typeof val === "string") return redactStringPatterns(val);
+  if (typeof val !== "object") return val;
+  if (Array.isArray(val)) return val.map(sanitizeDiagnosticJsonValue);
+
+  const sanitized = {};
+  for (const [k, v] of Object.entries(val)) {
+    const normKey = k.toLowerCase().replace(/[^a-z0-9]/g, "");
+    if (SENSITIVE_DIAGNOSTIC_KEYS.has(normKey)) {
+      sanitized[k] = Array.isArray(v) ? ["[REDACTED]"] : "[REDACTED]";
+    } else {
+      sanitized[k] = sanitizeDiagnosticJsonValue(v);
+    }
+  }
+  return sanitized;
+}
+
+function redactSensitiveText(rawText) {
+  const clean = stripAnsiAndControl(rawText);
   if (!clean) return "";
-  return clean.length > 300 ? clean.slice(-300) : clean;
+
+  const trimmed = clean.trim();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      return redactStringPatterns(JSON.stringify(sanitizeDiagnosticJsonValue(parsed)));
+    } catch {
+      // Fall through to embedded-span + regex redaction
+    }
+  }
+
+  const { spans } = extractCompletedJsonSpans(clean);
+  if (spans.length === 0) {
+    return redactStringPatterns(clean);
+  }
+
+  const parts = [];
+  let cursor = 0;
+  for (const s of spans) {
+    if (s.start > cursor) {
+      parts.push(redactStringPatterns(clean.slice(cursor, s.start)));
+    }
+    parts.push(JSON.stringify(sanitizeDiagnosticJsonValue(s.value)));
+    cursor = s.end;
+  }
+  if (cursor < clean.length) {
+    parts.push(redactStringPatterns(clean.slice(cursor)));
+  }
+  return redactStringPatterns(parts.join(""));
+}
+
+function sanitizeErrorMessage(err) {
+  const raw = err instanceof Error ? err.message : String(err || "");
+  return redactSensitiveText(raw).trim();
+}
+
+function formatOutputSnippet(rawOutput) {
+  const redacted = redactSensitiveText(rawOutput).trim();
+  if (!redacted) return "";
+  return redacted.length > 300 ? redacted.slice(-300) : redacted;
 }
 
 function normalizeBatchStdin(stdinCommands) {
@@ -2050,7 +2197,7 @@ async function readWalletStateIntoCache(network) {
     cache.walletBirthday = readRecordedBirthday(cfg.dataDir);
     cache.transactions = nextTransactions;
     cache.valueTransfersCount = nextValueTransfersCount;
-    cache.lastWalletReadSnippet = diagnosticSummary.slice(0, 600);
+    cache.lastWalletReadSnippet = redactSensitiveText(diagnosticSummary).slice(0, 600);
     cache.lastWalletRefreshAt = new Date().toISOString();
     cache.cacheRefreshOk = true;
 
@@ -2146,7 +2293,7 @@ async function syncAndRefreshCache(network, { syncOpts = {} } = {}) {
     });
   } catch (err) {
     cache.synced = false;
-    cache.lastError = err instanceof Error ? err.message : String(err);
+    cache.lastError = sanitizeErrorMessage(err);
     console.warn(`[trustpay-shielded-relayer] ${network} background sync warning:`, cache.lastError);
   } finally {
     cache.walletPersisted = hasPersistedWallet(cfg.dataDir);
@@ -2214,7 +2361,7 @@ async function performRescan(network, _requestedBirthday, { syncOpts = {} } = {}
     });
   } catch (err) {
     cache.synced = false;
-    cache.lastError = err instanceof Error ? err.message : String(err);
+    cache.lastError = sanitizeErrorMessage(err);
     console.warn(`[trustpay-shielded-relayer] ${network} rescan error:`, cache.lastError);
     throw err;
   } finally {
@@ -2334,7 +2481,9 @@ function formatNetworkHealth(cache) {
     syncStartedAt: cache.syncStartedAt,
     syncDurationMs: liveDuration,
     syncProgress: cache.syncProgress,
-    syncStateRange: cache.syncStateRange || null,
+    syncStateRange: cache.syncStateRange
+      ? sanitizeDiagnosticJsonValue(cache.syncStateRange)
+      : null,
     lastSyncedAt: cache.lastSyncedAt,
     lastWalletRefreshAt: cache.lastWalletRefreshAt,
     cacheRefreshOk: cache.cacheRefreshOk,
@@ -2357,14 +2506,40 @@ function formatNetworkHealth(cache) {
     unconfirmedBalanceZatoshis: Number(cache.balances?.unconfirmedShieldedZatoshis ?? 0),
     valueTransfersCount: Number(cache.valueTransfersCount ?? 0),
     recentTxIds: getRecentIncomingTxIds(cache.transactions, 10),
-    lastWalletReadSnippet: cache.lastWalletReadSnippet || "",
-    lastError: cache.lastError,
-    lastOutputSnippet: cache.lastOutputSnippet || "",
+    lastWalletReadSnippet: cache.lastWalletReadSnippet
+      ? redactSensitiveText(cache.lastWalletReadSnippet)
+      : "",
+    lastError: cache.lastError ? sanitizeErrorMessage(cache.lastError) : null,
+    lastOutputSnippet: cache.lastOutputSnippet
+      ? redactSensitiveText(cache.lastOutputSnippet)
+      : "",
   };
 }
 
-// Fast < 5ms health endpoint with zero blocking zingo-cli execution
+// Public minimal liveness/readiness endpoint for Docker HEALTHCHECK (zero sensitive fields)
 app.get("/health", (_req, res) => {
+  const configuredCaches = Object.values(walletCache).filter((c) => c.configured);
+  const allSynced =
+    configuredCaches.length > 0 && configuredCaches.every((c) => c.synced);
+  const activeCache = walletCache.testnet.configured
+    ? walletCache.testnet
+    : walletCache.mainnet;
+
+  res.status(DATA_DIR_STATE.available ? 200 : 503).json({
+    ok: DATA_DIR_STATE.available,
+    service: "trustpay-zcash-shielded-relayer",
+    configured: configuredCaches.length > 0,
+    dataDirAvailable: DATA_DIR_STATE.available,
+    synced: DATA_DIR_STATE.available && allSynced,
+    isSyncing: Boolean(activeCache.isSyncing),
+    processState: activeCache.configured ? activeCache.processState : "unconfigured",
+  });
+});
+
+app.use("/api", checkBearerAuth);
+
+// Authenticated operator diagnostics endpoint (never reachable before checkBearerAuth)
+app.get("/api/diagnostics", (_req, res) => {
   const configuredCaches = Object.values(walletCache).filter((c) => c.configured);
   const allSynced =
     configuredCaches.length > 0 && configuredCaches.every((c) => c.synced);
@@ -2417,15 +2592,15 @@ app.get("/health", (_req, res) => {
     recentTxIds: activeHealth.recentTxIds,
     lastWalletReadSnippet: activeHealth.lastWalletReadSnippet,
     lastOutputSnippet: activeHealth.lastOutputSnippet,
-    lastError: activeHealth.lastError || DATA_DIR_STATE.error || null,
+    lastError:
+      activeHealth.lastError ||
+      (DATA_DIR_STATE.error ? sanitizeErrorMessage(DATA_DIR_STATE.error) : null),
     networks: {
       testnet: formatNetworkHealth(walletCache.testnet),
       mainnet: formatNetworkHealth(walletCache.mainnet),
     },
   });
 });
-
-app.use("/api", checkBearerAuth);
 
 // Fast cached vault info (< 5ms once initialized)
 async function handleVaultInfo(req, res) {
@@ -2519,7 +2694,7 @@ async function handleRescan(req, res) {
     rescanning: true,
     network,
     birthday: parsedBirthday || getNetworkConfig(network).birthday || null,
-    message: `Triggered ${network} shielded wallet rescan in the background. Poll GET /health for live progress.`,
+    message: `Triggered ${network} shielded wallet rescan in the background. Poll authenticated GET /api/diagnostics for live progress.`,
   });
 }
 
@@ -2782,5 +2957,7 @@ export {
   stripLeadingCommandEcho,
   extractCompletedJsonValues,
   extractCompletedJsonSpans,
+  redactSensitiveText,
+  sanitizeErrorMessage,
   shellQuoteArg,
 };
