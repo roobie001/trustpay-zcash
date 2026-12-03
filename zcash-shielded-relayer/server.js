@@ -142,6 +142,8 @@ function createEmptyCache(network) {
     configured: Boolean(seedEnv && seedEnv.trim()),
     dataDir: networkDir,
     walletPersisted: hasPersistedWallet(networkDir),
+    walletBirthday: readRecordedBirthday(networkDir),
+    syncStateRange: null,
     initialized: false,
     synced: false,
     isSyncing: false,
@@ -564,12 +566,28 @@ function clearPersistedWalletFiles(dataDir) {
   try {
     if (!fs.existsSync(dataDir)) return;
     for (const name of fs.readdirSync(dataDir)) {
-      if (/wallet\.dat/i.test(name) || name === ".wallet-birthday") {
-        fs.rmSync(path.join(dataDir, name), { force: true });
+      if (
+        /^zingo-wallet\./i.test(name) ||
+        /wallet\.dat/i.test(name) ||
+        name === ".wallet-birthday" ||
+        /\.(?:wal|shm|lock|db)$/i.test(name)
+      ) {
+        fs.rmSync(path.join(dataDir, name), { recursive: true, force: true });
       }
     }
-  } catch {
-    // Ignore cleanup errors
+    for (const explicitFile of [
+      "zingo-wallet.dat",
+      "zingo-wallet.dat.wal",
+      "zingo-wallet.dat.shm",
+      ".wallet-birthday",
+    ]) {
+      const fullPath = path.join(dataDir, explicitFile);
+      if (fs.existsSync(fullPath)) {
+        fs.rmSync(fullPath, { recursive: true, force: true });
+      }
+    }
+  } catch (err) {
+    console.warn(`[trustpay-shielded-relayer] wallet cleanup warning in ${dataDir}:`, err);
   }
 }
 
@@ -597,23 +615,30 @@ async function ensureWalletInitialized(
   let recreated = false;
   if (hasPersistedWallet(cfg.dataDir)) {
     const recordedBirthday = readRecordedBirthday(cfg.dataDir);
-    const shouldReinitFromEarlierBirthday =
+    const shouldReinitForBirthday =
       forceRecreate ||
       Boolean(
         desiredBirthday &&
           cfg.seed &&
-          (!recordedBirthday || Number(recordedBirthday) > Number(desiredBirthday))
+          (!recordedBirthday || recordedBirthday !== desiredBirthday)
       );
 
-    if (shouldReinitFromEarlierBirthday) {
+    if (shouldReinitForBirthday) {
       console.warn(
-        `[trustpay-shielded-relayer] ${network} re-initializing wallet from birthday ${
+        `[trustpay-shielded-relayer] ${network} wiping stale zingo-wallet.dat and re-initializing from birthday ${
           desiredBirthday || "default"
-        } (previous marker: ${recordedBirthday || "unset"})`
+        } (previous .wallet-birthday: ${recordedBirthday || "missing"})`
       );
       clearPersistedWalletFiles(cfg.dataDir);
       walletCache[network].synced = false;
       walletCache[network].initialized = false;
+      walletCache[network].walletBirthday = null;
+      walletCache[network].addresses = {
+        unifiedAddress: null,
+        saplingAddress: null,
+        transparentAddress: null,
+      };
+      walletCache[network].transactions = [];
       recreated = true;
     }
   }
@@ -635,27 +660,34 @@ async function ensureWalletInitialized(
       const childEnv = { ...process.env, ZINGO_SEED: cfg.seed };
 
       try {
-        // Honor overrideBirthday or explicitly configured ZCASH_*_VAULT_BIRTHDAY verbatim; only query tip if unset
+        // Honor overrideBirthday or explicitly configured/clamped birthday; only query tip if unset
         const initialBirthday =
           desiredBirthday || (await probeTipHeightFromLightwalletd(network, serverUrl));
         const birthdayArgs = initialBirthday ? ["--birthday", initialBirthday] : [];
 
+        // Always restore explicitly with --seed first so zingo-cli never generates a random seed
         try {
-          await runZingoCli(["--nosync", ...attemptBaseArgs, ...birthdayArgs], {
-            env: childEnv,
-            stdinCommands: "addresses\nsave\nquit\n",
-            network,
-          });
-          if (initialBirthday) writeRecordedBirthday(cfg.dataDir, initialBirthday);
+          await runZingoCli(
+            [...attemptBaseArgs, "--seed", cfg.seed, ...birthdayArgs, "--nosync"],
+            { stdinCommands: "save\nquit\n", network }
+          );
+          if (initialBirthday) {
+            writeRecordedBirthday(cfg.dataDir, initialBirthday);
+            walletCache[network].walletBirthday = initialBirthday;
+          }
           lastErr = null;
           break;
         } catch (err1) {
           try {
-            await runZingoCli(
-              [...attemptBaseArgs, "--nosync", "--seed", cfg.seed, ...birthdayArgs],
-              { stdinCommands: "save\nquit\n", network }
-            );
-            if (initialBirthday) writeRecordedBirthday(cfg.dataDir, initialBirthday);
+            await runZingoCli(["--nosync", ...attemptBaseArgs, ...birthdayArgs], {
+              env: childEnv,
+              stdinCommands: "addresses\nsave\nquit\n",
+              network,
+            });
+            if (initialBirthday) {
+              writeRecordedBirthday(cfg.dataDir, initialBirthday);
+              walletCache[network].walletBirthday = initialBirthday;
+            }
             lastErr = null;
             break;
           } catch (err2) {
@@ -678,6 +710,7 @@ async function ensureWalletInitialized(
 
   walletCache[network].initialized = true;
   walletCache[network].walletPersisted = hasPersistedWallet(cfg.dataDir);
+  walletCache[network].walletBirthday = readRecordedBirthday(cfg.dataDir);
   const activeCfg = getNetworkConfig(network);
   return { cfg: activeCfg, baseArgs: buildBaseArgs(activeCfg.server), recreated };
 }
@@ -1125,9 +1158,9 @@ async function readWalletStateIntoCache(network) {
     cache.addresses = parseAddresses(extractJsonPayload(addrOut.stdout), addrOut.stdout, network);
   }
 
-  // Run fast single-process --nosync batch read (< 300ms) for balance, value_transfers, summaries, notes, and height
+  // Run fast single-process --nosync batch read (< 300ms) for balance, value_transfers, summaries, notes, height, sync status, and info
   const batchOut = await runZingoCli(["--nosync", ...baseArgs], {
-    stdinCommands: "balance\nvalue_transfers\nsummaries\nnotes\nheight\nquit\n",
+    stdinCommands: "balance\nvalue_transfers\nsummaries\nnotes\nheight\nsync status\ninfo\nquit\n",
     timeoutMs: COMMAND_TIMEOUT_MS,
     network,
   });
@@ -1135,6 +1168,8 @@ async function readWalletStateIntoCache(network) {
   const parsedValues = extractAllJsonValues(batchOut.stdout);
   let balanceJson = null;
   let valueTransfersList = null;
+  let syncStatusJson = null;
+  let infoJson = null;
   const rawEntries = [];
 
   for (const val of parsedValues) {
@@ -1157,6 +1192,24 @@ async function readWalletStateIntoCache(network) {
     }
 
     if (val && typeof val === "object") {
+      if (
+        !syncStatusJson &&
+        ("scan_ranges" in val ||
+          "percentage_total_blocks_scanned" in val ||
+          "sync_id" in val ||
+          "in_progress" in val)
+      ) {
+        syncStatusJson = val;
+      }
+      if (
+        !infoJson &&
+        ("latest_block_height" in val ||
+          "chain_name" in val ||
+          "version" in val ||
+          "birthday" in val)
+      ) {
+        infoJson = val;
+      }
       if (Array.isArray(val.value_transfers) && valueTransfersList === null) {
         valueTransfersList = val.value_transfers;
       }
@@ -1166,6 +1219,15 @@ async function readWalletStateIntoCache(network) {
       }
     }
   }
+
+  cache.syncStateRange =
+    syncStatusJson || infoJson
+      ? {
+          syncStatus: syncStatusJson || null,
+          info: infoJson || null,
+        }
+      : null;
+  cache.walletBirthday = readRecordedBirthday(getNetworkConfig(network).dataDir);
 
   if (balanceJson) {
     cache.balances = parseBalances(balanceJson);
@@ -1311,6 +1373,7 @@ async function performRescan(network, requestedBirthday) {
   try {
     await enqueueNetworkTask(network, async () => {
       if (parsedBirthday && cfg.seed) {
+        clearPersistedWalletFiles(cfg.dataDir);
         await ensureWalletInitialized(network, {
           overrideBirthday: parsedBirthday,
           forceRecreate: true,
@@ -1456,12 +1519,14 @@ function formatNetworkHealth(cache) {
     configured: cache.configured,
     dataDir: cache.dataDir,
     walletPersisted: cache.walletPersisted,
+    walletBirthday: cache.walletBirthday || readRecordedBirthday(cache.dataDir),
     initialized: cache.initialized,
     synced: cache.synced,
     isSyncing: cache.isSyncing,
     syncStartedAt: cache.syncStartedAt,
     syncDurationMs: liveDuration,
     syncProgress: cache.syncProgress,
+    syncStateRange: cache.syncStateRange || null,
     lastSyncedAt: cache.lastSyncedAt,
     blockHeight: cache.blockHeight,
     lightwalletdUrl: cache.lightwalletdUrl,
@@ -1503,10 +1568,12 @@ app.get("/health", (_req, res) => {
     service: "trustpay-zcash-shielded-relayer",
     dataDir: DATA_DIR,
     walletPersisted: activeHealth.walletPersisted,
+    walletBirthday: activeHealth.walletBirthday,
     synced: allSynced,
     syncStartedAt: activeHealth.syncStartedAt,
     syncDurationMs: activeHealth.syncDurationMs,
     syncProgress: activeHealth.syncProgress,
+    syncStateRange: activeHealth.syncStateRange,
     lastSyncedAt: latestSyncedAt,
     blockHeight: activeBlockHeight,
     lightwalletdUrl: activeHealth.lightwalletdUrl,
