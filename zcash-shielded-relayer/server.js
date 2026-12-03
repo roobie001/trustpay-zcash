@@ -425,10 +425,11 @@ function runZingoCli(
   });
 }
 
-function extractAllJsonValues(rawOutput) {
+function extractCompletedJsonValues(rawOutput) {
   const clean = stripAnsiAndControl(rawOutput);
   const values = [];
   let i = 0;
+  let lastConsumed = 0;
 
   while (i < clean.length) {
     const ch = clean[i];
@@ -471,6 +472,7 @@ function extractAllJsonValues(rawOutput) {
           try {
             values.push(JSON.parse(slice));
             parsedEnd = j;
+            lastConsumed = j + 1;
           } catch {
             // Not valid JSON; advance past starting bracket
           }
@@ -482,7 +484,11 @@ function extractAllJsonValues(rawOutput) {
     i = parsedEnd >= 0 ? parsedEnd + 1 : i + 1;
   }
 
-  return values;
+  return { values, lastConsumed };
+}
+
+function extractAllJsonValues(rawOutput) {
+  return extractCompletedJsonValues(rawOutput).values;
 }
 
 function extractJsonPayload(rawOutput) {
@@ -763,16 +769,192 @@ async function execWalletCommand(
   }
 }
 
-async function syncWallet(network, { timeoutMs = INCREMENTAL_SYNC_TIMEOUT_MS } = {}) {
-  try {
-    await execWalletCommand(network, ["sync", "run"], {
-      nosync: true,
-      extraCommands: ["sync poll"],
-      includeSave: true,
-      timeoutMs,
+function isSyncPollStatus(val) {
+  return Boolean(
+    val &&
+      typeof val === "object" &&
+      !Array.isArray(val) &&
+      ("scan_ranges" in val ||
+        "percentage_total_blocks_scanned" in val ||
+        "total_blocks_scanned" in val ||
+        "sync_id" in val)
+  );
+}
+
+function isPepperSyncComplete(status, elapsedMs) {
+  if (!status || typeof status !== "object") return false;
+  const rangesEmpty = Array.isArray(status.scan_ranges) && status.scan_ranges.length === 0;
+  const pct = Number(status.percentage_total_blocks_scanned ?? NaN);
+  const scanned = Number(status.total_blocks_scanned ?? status.synced_blocks ?? 0);
+  const inProgress = status.in_progress;
+
+  if (rangesEmpty) {
+    if (inProgress === false) return true;
+    if (Number.isFinite(pct) && pct >= 100) return true;
+    if (inProgress === undefined && elapsedMs >= 2000) return true;
+    return false;
+  }
+  if (Number.isFinite(pct) && pct >= 100 && (scanned > 0 || inProgress === false)) {
+    return true;
+  }
+  return false;
+}
+
+async function runPepperSyncSession(network, baseArgs, timeoutMs) {
+  const cache = walletCache[network];
+  const startedAt = Date.now();
+
+  return new Promise((resolve, reject) => {
+    const child = spawn(ZINGO_BIN, ["--nosync", ...baseArgs], {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: process.env,
     });
+
+    let stdout = "";
+    let cleanStdout = "";
+    let stderr = "";
+    let parseOffset = 0;
+    let finished = false;
+    let savingAndExiting = false;
+    let scanCompleted = false;
+    let lastSyncStatus = null;
+    let pollTimer = null;
+
+    const cleanupTimers = () => {
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      clearTimeout(timeoutTimer);
+    };
+
+    const timeoutTimer = setTimeout(() => {
+      if (!finished) {
+        finished = true;
+        cleanupTimers();
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Process already exited
+        }
+        recordOutputSnippet(network, stdout, stderr);
+        reject(new Error(`zingo-cli sync timed out after ${timeoutMs}ms`));
+      }
+    }, timeoutMs);
+
+    const beginSaveAndQuit = () => {
+      if (savingAndExiting || finished) return;
+      savingAndExiting = true;
+      scanCompleted = true;
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      if (child.stdin && child.stdin.writable) {
+        child.stdin.write("save\nquit\n");
+        child.stdin.end();
+      }
+    };
+
+    const inspectNewOutput = () => {
+      if (savingAndExiting || finished) return;
+      const tail = cleanStdout.slice(parseOffset);
+      if (!tail) return;
+
+      const { values, lastConsumed } = extractCompletedJsonValues(tail);
+      if (lastConsumed > 0) {
+        parseOffset += lastConsumed;
+      }
+
+      for (const val of values) {
+        if (!isSyncPollStatus(val)) continue;
+        lastSyncStatus = val;
+        const pct = Number(val.percentage_total_blocks_scanned ?? NaN);
+        const scanned = Number(val.total_blocks_scanned ?? val.synced_blocks ?? NaN);
+        const remainingRanges = Array.isArray(val.scan_ranges) ? val.scan_ranges.length : null;
+
+        cache.syncProgress = {
+          percent: Number.isFinite(pct) ? Number(pct.toFixed(2)) : null,
+          scannedBlocks: Number.isFinite(scanned) ? scanned : null,
+          remainingRanges,
+          inProgress: typeof val.in_progress === "boolean" ? val.in_progress : null,
+        };
+        cache.syncStateRange = {
+          ...(cache.syncStateRange || {}),
+          syncStatus: val,
+        };
+
+        if (isPepperSyncComplete(val, Date.now() - startedAt)) {
+          beginSaveAndQuit();
+          break;
+        }
+      }
+    };
+
+    child.stdout.on("data", (chunk) => {
+      const text = chunk.toString("utf8");
+      stdout += text;
+      cleanStdout += stripAnsiAndControl(text);
+      recordOutputSnippet(network, stdout, stderr);
+      inspectNewOutput();
+    });
+
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk.toString("utf8");
+      recordOutputSnippet(network, stdout, stderr);
+    });
+
+    child.on("error", (err) => {
+      cleanupTimers();
+      if (!finished) {
+        finished = true;
+        reject(err);
+      }
+    });
+
+    child.on("close", (code, signal) => {
+      cleanupTimers();
+      if (finished) return;
+      finished = true;
+      recordOutputSnippet(network, stdout, stderr);
+
+      if (/^\s*(?:unknown|unrecognized)\s+command/im.test(`${stdout}\n${stderr}`)) {
+        return reject(new Error(`UNSUPPORTED_SYNC_RUN: ${formatOutputSnippet(stderr || stdout)}`));
+      }
+      if (code !== 0) {
+        const detail = formatOutputSnippet(stderr || stdout) || `signal ${signal || "unknown"}`;
+        return reject(new Error(`zingo-cli sync exited ${code ?? "null"}: ${detail}`));
+      }
+      if (!scanCompleted) {
+        return reject(new Error("zingo-cli exited before PepperSync scan_ranges cleared."));
+      }
+      resolve({ stdout, stderr, scanCompleted, lastSyncStatus });
+    });
+
+    if (child.stdin) {
+      child.stdin.on("error", () => {});
+      child.stdin.write("sync run\n");
+    }
+
+    pollTimer = setInterval(() => {
+      if (!savingAndExiting && !finished && child.stdin && child.stdin.writable) {
+        child.stdin.write("sync poll\n");
+      }
+    }, 1000);
+  });
+}
+
+async function syncWallet(network, { timeoutMs = INCREMENTAL_SYNC_TIMEOUT_MS } = {}) {
+  const { baseArgs } = await ensureWalletInitialized(network);
+  try {
+    return await runPepperSyncSession(network, baseArgs, timeoutMs);
   } catch (err) {
-    if (/timed out/i.test(err?.message || "")) {
+    if (/timed out/i.test(err?.message || "") || !/UNSUPPORTED_SYNC_RUN/i.test(err?.message || "")) {
+      if (isGrpcTransportError(err) || /timed out/i.test(err?.message || "")) {
+        throw err;
+      }
+    }
+    if (!/UNSUPPORTED_SYNC_RUN/i.test(err?.message || "")) {
       throw err;
     }
     await execWalletCommand(network, ["sync"], {
@@ -780,6 +962,7 @@ async function syncWallet(network, { timeoutMs = INCREMENTAL_SYNC_TIMEOUT_MS } =
       includeSave: true,
       timeoutMs,
     });
+    return { scanCompleted: true, lastSyncStatus: null };
   }
 }
 
@@ -1328,10 +1511,14 @@ async function syncAndRefreshCache(network) {
       await syncWalletWithFallback(network, { timeoutMs: effectiveTimeoutMs });
       await readWalletStateIntoCache(network);
       cache.walletPersisted = hasPersistedWallet(cfg.dataDir);
-      cache.synced = true;
-      cache.lastSyncedAt = new Date().toISOString();
-      cache.lastSyncedMs = Date.now();
-      cache.lastError = null;
+      const remainingRanges = cache.syncStateRange?.syncStatus?.scan_ranges;
+      const scanRangesCleared = !(Array.isArray(remainingRanges) && remainingRanges.length > 0);
+      cache.synced = scanRangesCleared;
+      if (scanRangesCleared) {
+        cache.lastSyncedAt = new Date().toISOString();
+        cache.lastSyncedMs = Date.now();
+        cache.lastError = null;
+      }
     });
   } catch (err) {
     cache.lastError = err instanceof Error ? err.message : String(err);
@@ -1403,10 +1590,14 @@ async function performRescan(network, requestedBirthday) {
 
       await readWalletStateIntoCache(network);
       cache.walletPersisted = hasPersistedWallet(cfg.dataDir);
-      cache.synced = true;
-      cache.lastSyncedAt = new Date().toISOString();
-      cache.lastSyncedMs = Date.now();
-      cache.lastError = null;
+      const remainingRanges = cache.syncStateRange?.syncStatus?.scan_ranges;
+      const scanRangesCleared = !(Array.isArray(remainingRanges) && remainingRanges.length > 0);
+      cache.synced = scanRangesCleared;
+      if (scanRangesCleared) {
+        cache.lastSyncedAt = new Date().toISOString();
+        cache.lastSyncedMs = Date.now();
+        cache.lastError = null;
+      }
     });
   } catch (err) {
     cache.lastError = err instanceof Error ? err.message : String(err);
@@ -1752,8 +1943,8 @@ async function handleVerifyDeposit(req, res) {
     });
   }
 
-  // When cache misses and no sync is currently active, run immediate incremental sync + value_transfers refresh
-  if (!cache.isSyncing && (cache.synced || cache.walletPersisted || hasPersistedWallet(getNetworkConfig(network).dataDir))) {
+  // When already-synced cache misses and no sync is active, run immediate incremental sync + value_transfers refresh
+  if (!cache.isSyncing && cache.synced) {
     cache.isSyncing = true;
     cache.syncStartedMs = Date.now();
     cache.syncStartedAt = new Date(cache.syncStartedMs).toISOString();
@@ -1766,10 +1957,14 @@ async function handleVerifyDeposit(req, res) {
         });
         await readWalletStateIntoCache(network);
         cache.walletPersisted = hasPersistedWallet(getNetworkConfig(network).dataDir);
-        cache.synced = true;
-        cache.lastSyncedAt = new Date().toISOString();
-        cache.lastSyncedMs = Date.now();
-        cache.lastError = null;
+        const remainingRanges = cache.syncStateRange?.syncStatus?.scan_ranges;
+        const scanRangesCleared = !(Array.isArray(remainingRanges) && remainingRanges.length > 0);
+        cache.synced = scanRangesCleared;
+        if (scanRangesCleared) {
+          cache.lastSyncedAt = new Date().toISOString();
+          cache.lastSyncedMs = Date.now();
+          cache.lastError = null;
+        }
       });
     } catch (syncErr) {
       cache.lastError = syncErr instanceof Error ? syncErr.message : String(syncErr);
