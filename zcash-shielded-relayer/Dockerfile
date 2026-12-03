@@ -85,6 +85,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     libsqlite3-0 \
     libssl3 \
+    util-linux \
   && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /usr/local/bin/zingo-cli /usr/local/bin/zingo-cli

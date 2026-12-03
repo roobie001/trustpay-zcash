@@ -3,6 +3,7 @@ import { timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import express from "express";
 
 const PORT = Number(process.env.PORT || 7860);
@@ -21,26 +22,53 @@ function isDirWritable(dirPath) {
   }
 }
 
-function resolveDataDir() {
-  const preferred = (
-    process.env.ZCASH_DATA_DIR ||
-    process.env.ZINGO_DATA_DIR ||
-    "/data/zcash"
-  ).trim();
-  const fallback = "/tmp/zcash";
-
-  if (isDirWritable(preferred)) {
-    return preferred;
-  }
-  console.warn(
-    `[trustpay-shielded-relayer] ZCASH_DATA_DIR '${preferred}' is not writable; falling back to '${fallback}'`
+function isPersistentDataDirRequired(env = process.env) {
+  return Boolean(
+    env.NODE_ENV === "production" ||
+      env.ZCASH_REQUIRE_PERSISTENT_DATA_DIR === "true" ||
+      env.RAILWAY_ENVIRONMENT ||
+      env.RAILWAY_PROJECT_ID ||
+      env.RAILWAY_SERVICE_ID ||
+      env.RAILWAY_VOLUME_MOUNT_PATH ||
+      (env.ZCASH_DATA_DIR || env.ZINGO_DATA_DIR || "").trim()
   );
-  fs.mkdirSync(fallback, { recursive: true });
-  return fallback;
 }
 
-const DATA_DIR = resolveDataDir();
-console.log(`[trustpay-shielded-relayer] using ZCASH_DATA_DIR: ${DATA_DIR}`);
+function resolveDataDir(env = process.env) {
+  const preferred = (
+    env.ZCASH_DATA_DIR ||
+    env.ZINGO_DATA_DIR ||
+    "/data/zcash"
+  ).trim();
+  const requirePersistent = isPersistentDataDirRequired(env);
+
+  if (isDirWritable(preferred)) {
+    return { dataDir: preferred, available: true, requirePersistent, error: null };
+  }
+
+  if (requirePersistent) {
+    const error = `Persistent Zcash data directory '${preferred}' is unavailable or not writable; refusing ephemeral /tmp fallback.`;
+    console.error(`[trustpay-shielded-relayer] FATAL: ${error}`);
+    return { dataDir: preferred, available: false, requirePersistent: true, error };
+  }
+
+  const fallback = path.join(os.tmpdir(), "zcash");
+  if (isDirWritable(fallback)) {
+    console.warn(
+      `[trustpay-shielded-relayer] Local dev ZCASH_DATA_DIR '${preferred}' is not writable; using ephemeral dev directory '${fallback}'`
+    );
+    return { dataDir: fallback, available: true, requirePersistent: false, error: null };
+  }
+
+  const error = `Zcash data directory '${preferred}' and local dev fallback '${fallback}' are both unwritable.`;
+  return { dataDir: preferred, available: false, requirePersistent: false, error };
+}
+
+const DATA_DIR_STATE = resolveDataDir();
+const DATA_DIR = DATA_DIR_STATE.dataDir;
+console.log(
+  `[trustpay-shielded-relayer] using ZCASH_DATA_DIR: ${DATA_DIR} (available=${DATA_DIR_STATE.available}, persistentRequired=${DATA_DIR_STATE.requirePersistent})`
+);
 
 const DEFAULT_SERVER_LISTS = {
   testnet: [
@@ -117,9 +145,22 @@ const EXPLORER_BASES = {
 
 const COMMAND_TIMEOUT_MS = Number(process.env.ZINGO_CMD_TIMEOUT_MS || 45_000);
 const INITIAL_SYNC_TIMEOUT_MS = Number(process.env.ZINGO_INITIAL_SYNC_TIMEOUT_MS || 900_000);
-const INCREMENTAL_SYNC_TIMEOUT_MS = Number(process.env.ZINGO_INCREMENTAL_SYNC_TIMEOUT_MS || 45_000);
+const EXISTING_WALLET_CATCHUP_TIMEOUT_MS = Number(
+  process.env.ZINGO_EXISTING_CATCHUP_TIMEOUT_MS || INITIAL_SYNC_TIMEOUT_MS
+);
+const INCREMENTAL_SYNC_TIMEOUT_MS = Number(process.env.ZINGO_INCREMENTAL_SYNC_TIMEOUT_MS || 60_000);
+const CATCHUP_LAG_BLOCKS = Number(process.env.ZINGO_CATCHUP_LAG_BLOCKS || 100);
+const SYNC_INACTIVITY_TIMEOUT_MS = Number(process.env.ZINGO_SYNC_INACTIVITY_TIMEOUT_MS || 45_000);
+const SYNC_POLL_COOLDOWN_MS = Number(process.env.ZINGO_SYNC_POLL_COOLDOWN_MS || 1_500);
 const SYNC_INTERVAL_MS = Number(process.env.ZINGO_SYNC_INTERVAL_MS || 15_000);
+const MAX_STDIO_BUFFER_BYTES = Number(process.env.ZINGO_MAX_STDIO_BUFFER_BYTES || 65_536);
 const ZIP317_FEE_ZATOSHIS = Number(process.env.ZCASH_MINER_FEE_ZATOSHIS || 10_000);
+const PTY_SCRIPT_BIN =
+  process.platform !== "win32" &&
+    process.env.ZINGO_USE_PTY !== "false" &&
+    fs.existsSync("/usr/bin/script")
+    ? "/usr/bin/script"
+    : null;
 
 // Per-network mutex queue so two zingo-cli processes NEVER run concurrently on the same data dir
 const networkQueues = {
@@ -147,6 +188,7 @@ function createEmptyCache(network) {
     initialized: false,
     synced: false,
     isSyncing: false,
+    processState: "idle",
     syncStartedAt: null,
     syncStartedMs: 0,
     syncDurationMs: null,
@@ -154,6 +196,17 @@ function createEmptyCache(network) {
     lastProgressLogMs: 0,
     lastSyncedAt: null,
     lastSyncedMs: 0,
+    lastWalletRefreshAt: null,
+    cacheRefreshOk: null,
+    lastCommandSent: null,
+    lastCommandCompleted: null,
+    stdoutBytesReceived: 0,
+    stderrBytesReceived: 0,
+    lastStdoutMs: 0,
+    chainTipHeight: null,
+    walletScannedHeight: null,
+    scanRanges: null,
+    totalBlocksScanned: null,
     blockHeight: null,
     lightwalletdUrl: serverCandidates[network][0],
     lastError: null,
@@ -184,7 +237,7 @@ const walletCache = {
 function enqueueNetworkTask(network, fn) {
   const previous = networkQueues[network] || Promise.resolve();
   const next = previous.then(fn, fn);
-  networkQueues[network] = next.catch(() => {});
+  networkQueues[network] = next.catch(() => { });
   return next;
 }
 
@@ -303,30 +356,137 @@ function normalizeBatchStdin(stdinCommands) {
   return `${base}\nquit\n`;
 }
 
+function appendBoundedBuffer(current, addition, maxBytes = MAX_STDIO_BUFFER_BYTES) {
+  const combined = `${current}${addition}`;
+  if (Buffer.byteLength(combined, "utf8") <= maxBytes) {
+    return combined;
+  }
+  const sliced = combined.slice(-maxBytes);
+  return sliced;
+}
+
+function resetProcessDiagnostics(network) {
+  if (!network || !walletCache[network]) return;
+  const cache = walletCache[network];
+  cache.stdoutBytesReceived = 0;
+  cache.stderrBytesReceived = 0;
+  cache.lastStdoutMs = 0;
+  cache.lastCommandSent = null;
+  cache.lastCommandCompleted = null;
+  cache.lastOutputSnippet = "";
+}
+
+function shellQuoteArg(arg) {
+  return `'${String(arg).replace(/'/g, "'\\''")}'`;
+}
+
+function spawnZingoChild(args, { env = process.env, usePty = Boolean(PTY_SCRIPT_BIN) } = {}) {
+  const spawnEnv = usePty ? { TERM: "xterm", COLUMNS: "1000", ...env } : env;
+  const posixDetached = process.platform !== "win32";
+
+  if (usePty && PTY_SCRIPT_BIN) {
+    const shellCmd = [ZINGO_BIN, ...args].map(shellQuoteArg).join(" ");
+    const child = spawn(PTY_SCRIPT_BIN, ["-q", "-e", "-f", "-c", shellCmd, "/dev/null"], {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: spawnEnv,
+      detached: posixDetached,
+    });
+    return { child, usingPty: true, detached: posixDetached };
+  }
+
+  const useShell = process.platform === "win32" && /\.(?:cmd|bat)$/i.test(ZINGO_BIN);
+  const child = spawn(ZINGO_BIN, args, {
+    stdio: ["pipe", "pipe", "pipe"],
+    env: spawnEnv,
+    detached: posixDetached,
+    shell: useShell,
+  });
+  return { child, usingPty: false, detached: posixDetached };
+}
+
+function terminateChildSafely(
+  child,
+  detached = false,
+  { killEscalationMs = 1_200, maxWaitMs = 2_500 } = {}
+) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) {
+    return Promise.resolve();
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let killEscalation = null;
+    let hardCapTimer = null;
+
+    const cleanup = () => {
+      if (settled) return;
+      settled = true;
+      if (killEscalation) {
+        clearTimeout(killEscalation);
+        killEscalation = null;
+      }
+      if (hardCapTimer) {
+        clearTimeout(hardCapTimer);
+        hardCapTimer = null;
+      }
+      child.removeListener("close", onDone);
+      child.removeListener("exit", onDone);
+      resolve();
+    };
+
+    const onDone = () => cleanup();
+
+    const sendSignal = (sig) => {
+      try {
+        if (detached && process.platform !== "win32" && typeof child.pid === "number") {
+          process.kill(-child.pid, sig);
+        } else {
+          child.kill(sig);
+        }
+      } catch {
+        // Child already exited
+      }
+    };
+
+    child.once("close", onDone);
+    child.once("exit", onDone);
+    sendSignal("SIGTERM");
+
+    killEscalation = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        sendSignal("SIGKILL");
+      } else {
+        cleanup();
+      }
+    }, killEscalationMs);
+    if (typeof killEscalation.unref === "function") killEscalation.unref();
+
+    hardCapTimer = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        sendSignal("SIGKILL");
+      }
+      cleanup();
+    }, maxWaitMs);
+    if (typeof hardCapTimer.unref === "function") hardCapTimer.unref();
+  });
+}
+
 function parseSyncProgress(cleanText) {
   if (!cleanText) return null;
   const pctMatches = [...cleanText.matchAll(/"percentage_total_blocks_scanned"\s*:\s*([\d.]+)/gi)];
-  const genericPctMatches = [...cleanText.matchAll(/\b(\d{1,3}(?:\.\d+)?)\s*%/g)];
-  const scannedMatches = [...cleanText.matchAll(/"(?:scanned_blocks|synced_blocks)"\s*:\s*(\d+)/gi)];
-  const totalMatches = [...cleanText.matchAll(/"total_blocks"\s*:\s*(\d+)/gi)];
-  const heightMatches = [
-    ...cleanText.matchAll(/"(?:synced_to_height|current_block|height|latest_block_height)"\s*:\s*(\d+)/gi),
+  const scannedMatches = [
+    ...cleanText.matchAll(/"(?:total_blocks_scanned|scanned_blocks|synced_blocks)"\s*:\s*(\d+)/gi),
   ];
+  const totalMatches = [...cleanText.matchAll(/"total_blocks"\s*:\s*(\d+)/gi)];
 
   const percent =
-    pctMatches.length > 0
-      ? Number(pctMatches[pctMatches.length - 1][1])
-      : genericPctMatches.length > 0
-      ? Number(genericPctMatches[genericPctMatches.length - 1][1])
-      : null;
+    pctMatches.length > 0 ? Number(pctMatches[pctMatches.length - 1][1]) : null;
   const scannedBlocks =
     scannedMatches.length > 0 ? Number(scannedMatches[scannedMatches.length - 1][1]) : null;
   const totalBlocks =
     totalMatches.length > 0 ? Number(totalMatches[totalMatches.length - 1][1]) : null;
-  const currentBlock =
-    heightMatches.length > 0 ? Number(heightMatches[heightMatches.length - 1][1]) : null;
 
-  if (percent === null && scannedBlocks === null && totalBlocks === null && currentBlock === null) {
+  if (percent === null && scannedBlocks === null && totalBlocks === null) {
     return null;
   }
 
@@ -334,7 +494,7 @@ function parseSyncProgress(cleanText) {
     percent: Number.isFinite(percent) ? Number(percent.toFixed(2)) : null,
     scannedBlocks: Number.isFinite(scannedBlocks) ? scannedBlocks : null,
     totalBlocks: Number.isFinite(totalBlocks) ? totalBlocks : null,
-    currentBlock: Number.isFinite(currentBlock) && currentBlock > 0 ? currentBlock : null,
+    currentBlock: null,
   };
 }
 
@@ -348,57 +508,101 @@ function recordOutputSnippet(network, stdout, stderr) {
   }
   const progress = parseSyncProgress(combined);
   if (progress) {
-    cache.syncProgress = progress;
-    if (progress.currentBlock && (!cache.blockHeight || progress.currentBlock > cache.blockHeight)) {
-      cache.blockHeight = progress.currentBlock;
+    cache.syncProgress = {
+      ...(cache.syncProgress || {}),
+      percent: progress.percent ?? cache.syncProgress?.percent ?? null,
+      scannedBlocks: progress.scannedBlocks ?? cache.syncProgress?.scannedBlocks ?? null,
+      totalBlocks: progress.totalBlocks ?? cache.syncProgress?.totalBlocks ?? null,
+    };
+    if (progress.scannedBlocks !== null) {
+      cache.totalBlocksScanned = progress.scannedBlocks;
     }
     const now = Date.now();
     if (now - cache.lastProgressLogMs >= 10_000) {
       cache.lastProgressLogMs = now;
       console.log(
         `[trustpay-shielded-relayer] ${network} sync progress:`,
-        JSON.stringify(progress)
+        JSON.stringify(cache.syncProgress)
       );
     }
   }
 }
 
+function summarizeBatchCommands(stdinCommands) {
+  const cmds = String(stdinCommands || "")
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter((s) => s && s.toLowerCase() !== "quit");
+  if (cmds.length === 0) return "quit";
+  return cmds.slice(0, 8).join(", ");
+}
+
 function runZingoCli(
   args,
-  { stdinCommands, timeoutMs = COMMAND_TIMEOUT_MS, env = process.env, network = null } = {}
+  {
+    stdinCommands,
+    timeoutMs = COMMAND_TIMEOUT_MS,
+    env = process.env,
+    network = null,
+    usePty = false,
+    commandLabel = null,
+  } = {}
 ) {
   return new Promise((resolve, reject) => {
-    const child = spawn(ZINGO_BIN, args, { stdio: ["pipe", "pipe", "pipe"], env });
+    const cache = network && walletCache[network] ? walletCache[network] : null;
+    if (cache) {
+      resetProcessDiagnostics(network);
+      cache.lastCommandSent = commandLabel || summarizeBatchCommands(stdinCommands);
+    }
+
+    const { child, detached } = spawnZingoChild(args, { env, usePty });
     let stdout = "";
     let stderr = "";
     let finished = false;
     const batchInput = normalizeBatchStdin(stdinCommands);
 
+    const cleanupListeners = () => {
+      child.stdout?.removeListener("data", onStdout);
+      child.stderr?.removeListener("data", onStderr);
+    };
+
     const timer = setTimeout(() => {
-      if (!finished) {
-        finished = true;
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // Process already exited
-        }
-        recordOutputSnippet(network, stdout, stderr);
+      if (finished) return;
+      finished = true;
+      cleanupListeners();
+      recordOutputSnippet(network, stdout, stderr);
+      terminateChildSafely(child, detached).finally(() => {
         reject(new Error(`zingo-cli timed out after ${timeoutMs}ms`));
-      }
+      });
     }, timeoutMs);
 
-    child.stdout.on("data", (chunk) => {
-      stdout += chunk.toString("utf8");
+    const onStdout = (chunk) => {
+      if (finished) return;
+      const text = chunk.toString("utf8");
+      if (cache) {
+        cache.stdoutBytesReceived += Buffer.byteLength(text, "utf8");
+        cache.lastStdoutMs = Date.now();
+      }
+      stdout = appendBoundedBuffer(stdout, text);
       recordOutputSnippet(network, stdout, stderr);
-    });
-    child.stderr.on("data", (chunk) => {
-      stderr += chunk.toString("utf8");
+    };
+    const onStderr = (chunk) => {
+      if (finished) return;
+      const text = chunk.toString("utf8");
+      if (cache) {
+        cache.stderrBytesReceived += Buffer.byteLength(text, "utf8");
+      }
+      stderr = appendBoundedBuffer(stderr, text);
       recordOutputSnippet(network, stdout, stderr);
-    });
+    };
+
+    child.stdout.on("data", onStdout);
+    child.stderr.on("data", onStderr);
     child.on("error", (err) => {
       clearTimeout(timer);
       if (!finished) {
         finished = true;
+        cleanupListeners();
         recordOutputSnippet(network, stdout, stderr);
         reject(err);
       }
@@ -407,27 +611,31 @@ function runZingoCli(
       clearTimeout(timer);
       if (!finished) {
         finished = true;
+        cleanupListeners();
         recordOutputSnippet(network, stdout, stderr);
         if (code !== 0) {
           const detail = formatOutputSnippet(stderr || stdout) || `signal ${signal || "unknown"}`;
           reject(new Error(`zingo-cli exited ${code ?? "null"}: ${detail}`));
         } else {
+          if (cache && cache.lastCommandSent) {
+            cache.lastCommandCompleted = cache.lastCommandSent;
+          }
           resolve({ stdout, stderr });
         }
       }
     });
 
     if (child.stdin) {
-      child.stdin.on("error", () => {});
+      child.stdin.on("error", () => { });
       child.stdin.write(batchInput);
       child.stdin.end();
     }
   });
 }
 
-function extractCompletedJsonValues(rawOutput) {
+function extractCompletedJsonSpans(rawOutput) {
   const clean = stripAnsiAndControl(rawOutput);
-  const values = [];
+  const spans = [];
   let i = 0;
   let lastConsumed = 0;
 
@@ -470,7 +678,7 @@ function extractCompletedJsonValues(rawOutput) {
         if (stack.length === 0) {
           const slice = clean.slice(i, j + 1);
           try {
-            values.push(JSON.parse(slice));
+            spans.push({ value: JSON.parse(slice), start: i, end: j + 1 });
             parsedEnd = j;
             lastConsumed = j + 1;
           } catch {
@@ -484,7 +692,12 @@ function extractCompletedJsonValues(rawOutput) {
     i = parsedEnd >= 0 ? parsedEnd + 1 : i + 1;
   }
 
-  return { values, lastConsumed };
+  return { spans, clean, lastConsumed };
+}
+
+function extractCompletedJsonValues(rawOutput) {
+  const { spans, lastConsumed } = extractCompletedJsonSpans(rawOutput);
+  return { values: spans.map((s) => s.value), lastConsumed };
 }
 
 function extractAllJsonValues(rawOutput) {
@@ -568,41 +781,20 @@ function writeRecordedBirthday(dataDir, birthday) {
   }
 }
 
-function clearPersistedWalletFiles(dataDir) {
-  try {
-    if (!fs.existsSync(dataDir)) return;
-    for (const name of fs.readdirSync(dataDir)) {
-      if (
-        /^zingo-wallet\./i.test(name) ||
-        /wallet\.dat/i.test(name) ||
-        name === ".wallet-birthday" ||
-        /\.(?:wal|shm|lock|db)$/i.test(name)
-      ) {
-        fs.rmSync(path.join(dataDir, name), { recursive: true, force: true });
-      }
-    }
-    for (const explicitFile of [
-      "zingo-wallet.dat",
-      "zingo-wallet.dat.wal",
-      "zingo-wallet.dat.shm",
-      ".wallet-birthday",
-    ]) {
-      const fullPath = path.join(dataDir, explicitFile);
-      if (fs.existsSync(fullPath)) {
-        fs.rmSync(fullPath, { recursive: true, force: true });
-      }
-    }
-  } catch (err) {
-    console.warn(`[trustpay-shielded-relayer] wallet cleanup warning in ${dataDir}:`, err);
+async function ensureWalletInitialized(network, { overrideBirthday = null } = {}) {
+  const activeState = DATA_DIR_STATE;
+  if (!activeState.available) {
+    throw new Error(
+      activeState.error ||
+        `Persistent Zcash data directory '${activeState.dataDir}' is unavailable.`
+    );
   }
-}
-
-async function ensureWalletInitialized(
-  network,
-  { overrideBirthday = null, forceRecreate = false } = {}
-) {
   const cfg = getNetworkConfig(network);
-  fs.mkdirSync(cfg.dataDir, { recursive: true });
+  if (!isDirWritable(cfg.dataDir)) {
+    throw new Error(
+      `Zcash ${network} wallet directory '${cfg.dataDir}' is unavailable or not writable.`
+    );
+  }
 
   const buildBaseArgs = (serverUrl) => [
     "--chain",
@@ -618,37 +810,16 @@ async function ensureWalletInitialized(
       ? String(overrideBirthday)
       : cfg.birthday || null;
 
-  let recreated = false;
+  // Preserve any existing persisted wallet on disk; never delete, wipe, or reinitialize zingo-wallet.dat
   if (hasPersistedWallet(cfg.dataDir)) {
-    const recordedBirthday = readRecordedBirthday(cfg.dataDir);
-    const shouldReinitForBirthday =
-      forceRecreate ||
-      Boolean(
-        desiredBirthday &&
-          cfg.seed &&
-          (!recordedBirthday || recordedBirthday !== desiredBirthday)
-      );
-
-    if (shouldReinitForBirthday) {
-      console.warn(
-        `[trustpay-shielded-relayer] ${network} wiping stale zingo-wallet.dat and re-initializing from birthday ${
-          desiredBirthday || "default"
-        } (previous .wallet-birthday: ${recordedBirthday || "missing"})`
-      );
-      clearPersistedWalletFiles(cfg.dataDir);
-      walletCache[network].synced = false;
-      walletCache[network].initialized = false;
-      walletCache[network].walletBirthday = null;
-      walletCache[network].addresses = {
-        unifiedAddress: null,
-        saplingAddress: null,
-        transparentAddress: null,
-      };
-      walletCache[network].transactions = [];
-      recreated = true;
-    }
+    walletCache[network].initialized = true;
+    walletCache[network].walletPersisted = true;
+    walletCache[network].walletBirthday = readRecordedBirthday(cfg.dataDir);
+    const activeCfg = getNetworkConfig(network);
+    return { cfg: activeCfg, baseArgs: buildBaseArgs(activeCfg.server), recreated: false };
   }
 
+  let recreated = false;
   if (!hasPersistedWallet(cfg.dataDir)) {
     recreated = true;
     if (!cfg.seed) {
@@ -772,42 +943,102 @@ async function execWalletCommand(
 function isSyncPollStatus(val) {
   return Boolean(
     val &&
-      typeof val === "object" &&
-      !Array.isArray(val) &&
-      ("scan_ranges" in val ||
-        "percentage_total_blocks_scanned" in val ||
-        "total_blocks_scanned" in val ||
-        "sync_id" in val)
+    typeof val === "object" &&
+    !Array.isArray(val) &&
+    ("scan_ranges" in val ||
+      "percentage_total_blocks_scanned" in val ||
+      "total_blocks_scanned" in val ||
+      "sync_id" in val)
   );
 }
 
-function isPepperSyncComplete(status, elapsedMs) {
-  if (!status || typeof status !== "object") return false;
-  const rangesEmpty = Array.isArray(status.scan_ranges) && status.scan_ranges.length === 0;
-  const pct = Number(status.percentage_total_blocks_scanned ?? NaN);
-  const scanned = Number(status.total_blocks_scanned ?? status.synced_blocks ?? 0);
-  const inProgress = status.in_progress;
+function isPepperSyncComplete(status, elapsedMs = 0, { consecutiveEmptyPolls = 0 } = {}) {
+  if (!status || typeof status !== "object" || Array.isArray(status)) return false;
+  if (!Array.isArray(status.scan_ranges) || status.scan_ranges.length > 0) return false;
+  if (status.in_progress === true) return false;
 
-  if (rangesEmpty) {
-    if (inProgress === false) return true;
-    if (Number.isFinite(pct) && pct >= 100) return true;
-    if (inProgress === undefined && elapsedMs >= 2000) return true;
-    return false;
-  }
-  if (Number.isFinite(pct) && pct >= 100 && (scanned > 0 || inProgress === false)) {
+  const hasPctField =
+    status.percentage_total_blocks_scanned !== undefined &&
+    status.percentage_total_blocks_scanned !== null;
+  const pct = hasPctField ? Number(status.percentage_total_blocks_scanned) : NaN;
+  const scanned = Number(status.total_blocks_scanned ?? status.synced_blocks ?? 0);
+
+  if (status.in_progress === false) {
+    // Reject contradictory partial progress even when in_progress is false
+    if (Number.isFinite(pct) && pct < 100 && !(pct === 0 && scanned === 0)) {
+      return false;
+    }
     return true;
   }
+
+  // If in_progress is omitted, require consecutive polls confirming empty scan_ranges and 100%
+  if (
+    status.in_progress === undefined &&
+    consecutiveEmptyPolls >= 2 &&
+    elapsedMs >= 0 &&
+    Number.isFinite(pct) &&
+    pct >= 100
+  ) {
+    return true;
+  }
+
   return false;
 }
 
-async function runPepperSyncSession(network, baseArgs, timeoutMs) {
+function stripLeadingCommandEcho(text, cmd) {
+  const escapedCmd = String(cmd || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const exactCmdRe = new RegExp(`^${escapedCmd}$`, "i");
+  // Strip interactive REPL prompt prefixes such as "(test) Block:4689000 (type 'help') >> " or ">> "
+  const promptPrefixRe = /^(?:\([^)]*\)\s*|Block:\S+\s*|type\s+'help'\s*)*>>\s*/i;
+  const barePromptRe = /^(?:\([^)]*\)\s*|Block:\S+\s*|type\s+'help'\s*)*$/i;
+
+  const lines = String(text || "").split("\n");
+  const filtered = [];
+  let strippedEcho = false;
+
+  for (const line of lines) {
+    let trimmed = line.trim();
+    if (!trimmed) continue;
+
+    // Strip any prompt prefix before checking echoed commands or actual output
+    while (promptPrefixRe.test(trimmed)) {
+      trimmed = trimmed.replace(promptPrefixRe, "").trim();
+    }
+    if (!trimmed || barePromptRe.test(trimmed)) {
+      continue;
+    }
+    if (!strippedEcho && exactCmdRe.test(trimmed)) {
+      strippedEcho = true;
+      continue;
+    }
+    filtered.push(trimmed);
+  }
+  return filtered.join("\n");
+}
+
+async function runPepperSyncSession(
+  network,
+  baseArgs,
+  timeoutMs,
+  {
+    inactivityTimeoutMs = SYNC_INACTIVITY_TIMEOUT_MS,
+    pollCooldownMs = SYNC_POLL_COOLDOWN_MS,
+    saveSettleMs = 1_500,
+    usePty = Boolean(PTY_SCRIPT_BIN),
+  } = {}
+) {
   const cache = walletCache[network];
   const startedAt = Date.now();
+  resetProcessDiagnostics(network);
+  cache.syncProgress = null;
+  cache.scanRanges = null;
+  cache.totalBlocksScanned = null;
+  cache.processState = "spawning";
 
   return new Promise((resolve, reject) => {
-    const child = spawn(ZINGO_BIN, ["--nosync", ...baseArgs], {
-      stdio: ["pipe", "pipe", "pipe"],
+    const { child, detached } = spawnZingoChild(["--nosync", ...baseArgs], {
       env: process.env,
+      usePty,
     });
 
     let stdout = "";
@@ -815,145 +1046,333 @@ async function runPepperSyncSession(network, baseArgs, timeoutMs) {
     let stderr = "";
     let parseOffset = 0;
     let finished = false;
-    let savingAndExiting = false;
     let scanCompleted = false;
+    let awaitingPollResponse = false;
+    let consecutiveEmptyPolls = 0;
+    let lastActivityAt = startedAt;
     let lastSyncStatus = null;
-    let pollTimer = null;
+    let pollCooldownTimer = null;
+    let saveSettleTimer = null;
+    let inactivityTimer = null;
 
     const cleanupTimers = () => {
-      if (pollTimer) {
-        clearInterval(pollTimer);
-        pollTimer = null;
+      if (pollCooldownTimer) {
+        clearTimeout(pollCooldownTimer);
+        pollCooldownTimer = null;
       }
-      clearTimeout(timeoutTimer);
+      if (saveSettleTimer) {
+        clearTimeout(saveSettleTimer);
+        saveSettleTimer = null;
+      }
+      if (inactivityTimer) {
+        clearInterval(inactivityTimer);
+        inactivityTimer = null;
+      }
+      clearTimeout(maxTimeoutTimer);
     };
 
-    const timeoutTimer = setTimeout(() => {
-      if (!finished) {
-        finished = true;
-        cleanupTimers();
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // Process already exited
-        }
-        recordOutputSnippet(network, stdout, stderr);
-        reject(new Error(`zingo-cli sync timed out after ${timeoutMs}ms`));
-      }
+    const cleanupListeners = () => {
+      child.stdout?.removeListener("data", onStdout);
+      child.stderr?.removeListener("data", onStderr);
+    };
+
+    const failSession = (state, errMessage) => {
+      if (finished) return;
+      finished = true;
+      cache.processState = state;
+      cleanupTimers();
+      cleanupListeners();
+      recordOutputSnippet(network, stdout, stderr);
+      terminateChildSafely(child, detached).finally(() => {
+        reject(new Error(errMessage));
+      });
+    };
+
+    const maxTimeoutTimer = setTimeout(() => {
+      failSession("timed_out", `zingo-cli sync timed out after ${timeoutMs}ms`);
     }, timeoutMs);
 
-    const beginSaveAndQuit = () => {
-      if (savingAndExiting || finished) return;
-      savingAndExiting = true;
-      scanCompleted = true;
-      if (pollTimer) {
-        clearInterval(pollTimer);
-        pollTimer = null;
+    inactivityTimer = setInterval(() => {
+      if (finished) return;
+      const idleMs = Date.now() - lastActivityAt;
+      if (idleMs > inactivityTimeoutMs) {
+        failSession(
+          "timed_out",
+          `zingo-cli sync stalled (no output for ${idleMs}ms, state=${cache.processState})`
+        );
       }
-      if (child.stdin && child.stdin.writable) {
-        child.stdin.write("save\nquit\n");
+    }, Math.min(2_000, Math.max(200, Math.floor(inactivityTimeoutMs / 4))));
+
+    const writeLine = (cmd) => {
+      if (finished || !child.stdin || !child.stdin.writable) return false;
+      cache.lastCommandSent = cmd;
+      child.stdin.write(`${cmd}\n`);
+      return true;
+    };
+
+    const sendQuitNow = () => {
+      if (finished) return;
+      if (saveSettleTimer) {
+        clearTimeout(saveSettleTimer);
+        saveSettleTimer = null;
+      }
+      if (cache.processState === "saving") {
+        cache.lastCommandCompleted = "save";
+      }
+      cache.processState = "exiting";
+      writeLine("quit");
+      if (child.stdin) {
         child.stdin.end();
       }
     };
 
+    const beginSaveAndQuit = () => {
+      if (finished || cache.processState === "saving" || cache.processState === "exiting") return;
+      if (pollCooldownTimer) {
+        clearTimeout(pollCooldownTimer);
+        pollCooldownTimer = null;
+      }
+      awaitingPollResponse = false;
+      scanCompleted = true;
+      parseOffset = cleanStdout.length;
+      cache.processState = "saving";
+      writeLine("save");
+      saveSettleTimer = setTimeout(sendQuitNow, saveSettleMs);
+    };
+
+    const sendNextPoll = () => {
+      pollCooldownTimer = null;
+      if (finished || cache.processState !== "polling_sync" || awaitingPollResponse) return;
+      awaitingPollResponse = true;
+      if (!writeLine("sync poll")) {
+        failSession("failed", "Cannot write sync poll: zingo-cli stdin is not writable.");
+      }
+    };
+
     const inspectNewOutput = () => {
-      if (savingAndExiting || finished) return;
+      if (finished) return;
       const tail = cleanStdout.slice(parseOffset);
       if (!tail) return;
 
-      const { values, lastConsumed } = extractCompletedJsonValues(tail);
-      if (lastConsumed > 0) {
-        parseOffset += lastConsumed;
+      if (
+        cache.processState !== "exiting" &&
+        /^\s*(?:unknown|unrecognized)\s+command/im.test(tail)
+      ) {
+        failSession(
+          "failed",
+          `UNSUPPORTED_SYNC_RUN: ${formatOutputSnippet(tail)}`
+        );
+        return;
       }
 
-      for (const val of values) {
-        if (!isSyncPollStatus(val)) continue;
-        lastSyncStatus = val;
-        const pct = Number(val.percentage_total_blocks_scanned ?? NaN);
-        const scanned = Number(val.total_blocks_scanned ?? val.synced_blocks ?? NaN);
-        const remainingRanges = Array.isArray(val.scan_ranges) ? val.scan_ranges.length : null;
+      if (cache.processState === "launching_sync") {
+        const nonEchoTail = stripLeadingCommandEcho(tail, "sync run");
+        if (!nonEchoTail.trim()) return;
 
-        cache.syncProgress = {
-          percent: Number.isFinite(pct) ? Number(pct.toFixed(2)) : null,
-          scannedBlocks: Number.isFinite(scanned) ? scanned : null,
-          remainingRanges,
-          inProgress: typeof val.in_progress === "boolean" ? val.in_progress : null,
-        };
-        cache.syncStateRange = {
-          ...(cache.syncStateRange || {}),
-          syncStatus: val,
-        };
+        const { values } = extractCompletedJsonValues(nonEchoTail);
+        const sawPollPayload = values.some(isSyncPollStatus);
+        const sawExplicitSyncAck =
+          /(?:launching sync task|sync started|already syncing|"sync_id"\s*:)/i.test(nonEchoTail);
+        if (!sawPollPayload && !sawExplicitSyncAck) return;
 
-        if (isPepperSyncComplete(val, Date.now() - startedAt)) {
-          beginSaveAndQuit();
-          break;
+        cache.lastCommandCompleted = "sync run";
+        cache.processState = "polling_sync";
+        parseOffset = cleanStdout.length;
+
+        // If sync run already emitted a poll payload, process it immediately
+        let handledInlinePoll = false;
+        for (const val of values) {
+          if (!isSyncPollStatus(val)) continue;
+          handledInlinePoll = true;
+          lastSyncStatus = val;
+          const pct = Number(val.percentage_total_blocks_scanned ?? NaN);
+          const rangesEmpty = Array.isArray(val.scan_ranges) && val.scan_ranges.length === 0;
+          if (rangesEmpty && val.in_progress !== true && Number.isFinite(pct) && pct >= 100) {
+            consecutiveEmptyPolls += 1;
+          } else {
+            consecutiveEmptyPolls = 0;
+          }
+          if (
+            isPepperSyncComplete(val, Date.now() - startedAt, { consecutiveEmptyPolls })
+          ) {
+            beginSaveAndQuit();
+            return;
+          }
+        }
+        if (!handledInlinePoll) {
+          pollCooldownTimer = setTimeout(sendNextPoll, Math.min(300, pollCooldownMs));
+        }
+        return;
+      }
+
+      if (cache.processState === "polling_sync") {
+        const nonEchoTail = stripLeadingCommandEcho(tail, "sync poll");
+        const { values, lastConsumed } = extractCompletedJsonValues(nonEchoTail);
+        if (lastConsumed > 0) {
+          parseOffset = cleanStdout.length;
+        }
+
+        for (const val of values) {
+          if (!isSyncPollStatus(val)) continue;
+          awaitingPollResponse = false;
+          cache.lastCommandCompleted = "sync poll";
+          lastSyncStatus = val;
+
+          const pct = Number(val.percentage_total_blocks_scanned ?? NaN);
+          const scanned = Number(val.total_blocks_scanned ?? val.synced_blocks ?? NaN);
+          const remainingRanges = Array.isArray(val.scan_ranges) ? val.scan_ranges : null;
+          const rangesEmpty = Boolean(remainingRanges && remainingRanges.length === 0);
+
+          if (rangesEmpty && val.in_progress !== true && Number.isFinite(pct) && pct >= 100) {
+            consecutiveEmptyPolls += 1;
+          } else {
+            consecutiveEmptyPolls = 0;
+          }
+
+          cache.scanRanges = remainingRanges;
+          if (Number.isFinite(scanned)) {
+            cache.totalBlocksScanned = scanned;
+          }
+          if (typeof val.synced_to_height === "number" && val.synced_to_height > 0) {
+            cache.walletScannedHeight = val.synced_to_height;
+          } else if (typeof val.wallet_height === "number" && val.wallet_height > 0) {
+            cache.walletScannedHeight = val.wallet_height;
+          }
+
+          cache.syncProgress = {
+            percent: Number.isFinite(pct) ? Number(pct.toFixed(2)) : null,
+            scannedBlocks: Number.isFinite(scanned) ? scanned : null,
+            remainingRanges: remainingRanges ? remainingRanges.length : null,
+            inProgress: typeof val.in_progress === "boolean" ? val.in_progress : null,
+          };
+          cache.syncStateRange = {
+            ...(cache.syncStateRange || {}),
+            syncStatus: val,
+          };
+
+          if (
+            isPepperSyncComplete(val, Date.now() - startedAt, { consecutiveEmptyPolls })
+          ) {
+            beginSaveAndQuit();
+            return;
+          }
+
+          if (!pollCooldownTimer) {
+            pollCooldownTimer = setTimeout(sendNextPoll, pollCooldownMs);
+          }
+        }
+        return;
+      }
+
+      if (cache.processState === "saving") {
+        const nonEchoTail = stripLeadingCommandEcho(tail, "save");
+        if (
+          /(?:launching save task|successfully saved|\bsaved\b|save complete|"result"\s*:\s*"success")/i.test(
+            nonEchoTail
+          )
+        ) {
+          sendQuitNow();
         }
       }
     };
 
-    child.stdout.on("data", (chunk) => {
+    const appendCleanStdout = (text) => {
+      const stripped = stripAnsiAndControl(text);
+      const next = `${cleanStdout}${stripped}`;
+      if (Buffer.byteLength(next, "utf8") <= MAX_STDIO_BUFFER_BYTES) {
+        cleanStdout = next;
+      } else {
+        const prevLen = cleanStdout.length;
+        const kept = next.slice(-MAX_STDIO_BUFFER_BYTES);
+        const dropped = prevLen + stripped.length - kept.length;
+        cleanStdout = kept;
+        parseOffset = Math.max(0, parseOffset - Math.max(0, dropped));
+      }
+    };
+
+    const onStdout = (chunk) => {
+      if (finished) return;
       const text = chunk.toString("utf8");
-      stdout += text;
-      cleanStdout += stripAnsiAndControl(text);
+      lastActivityAt = Date.now();
+      cache.stdoutBytesReceived += Buffer.byteLength(text, "utf8");
+      cache.lastStdoutMs = lastActivityAt;
+      stdout = appendBoundedBuffer(stdout, text);
+      appendCleanStdout(text);
       recordOutputSnippet(network, stdout, stderr);
       inspectNewOutput();
-    });
+    };
 
-    child.stderr.on("data", (chunk) => {
-      stderr += chunk.toString("utf8");
+    const onStderr = (chunk) => {
+      if (finished) return;
+      const text = chunk.toString("utf8");
+      lastActivityAt = Date.now();
+      cache.stderrBytesReceived += Buffer.byteLength(text, "utf8");
+      stderr = appendBoundedBuffer(stderr, text);
       recordOutputSnippet(network, stdout, stderr);
-    });
+      if (/^\s*(?:unknown|unrecognized)\s+command/im.test(text)) {
+        failSession("failed", `UNSUPPORTED_SYNC_RUN: ${formatOutputSnippet(text)}`);
+      }
+    };
+
+    child.stdout.on("data", onStdout);
+    child.stderr.on("data", onStderr);
 
     child.on("error", (err) => {
       cleanupTimers();
+      cleanupListeners();
       if (!finished) {
         finished = true;
+        cache.processState = "failed";
         reject(err);
       }
     });
 
     child.on("close", (code, signal) => {
       cleanupTimers();
+      cleanupListeners();
       if (finished) return;
       finished = true;
       recordOutputSnippet(network, stdout, stderr);
 
       if (/^\s*(?:unknown|unrecognized)\s+command/im.test(`${stdout}\n${stderr}`)) {
+        cache.processState = "failed";
         return reject(new Error(`UNSUPPORTED_SYNC_RUN: ${formatOutputSnippet(stderr || stdout)}`));
       }
       if (code !== 0) {
+        cache.processState = "failed";
         const detail = formatOutputSnippet(stderr || stdout) || `signal ${signal || "unknown"}`;
         return reject(new Error(`zingo-cli sync exited ${code ?? "null"}: ${detail}`));
       }
       if (!scanCompleted) {
+        cache.processState = "failed";
         return reject(new Error("zingo-cli exited before PepperSync scan_ranges cleared."));
       }
-      resolve({ stdout, stderr, scanCompleted, lastSyncStatus });
+      if (cache.processState === "exiting") {
+        cache.lastCommandCompleted = "quit";
+      }
+      cache.processState = "completed";
+      resolve({
+        stdout,
+        stderr,
+        scanCompleted,
+        lastSyncStatus,
+        stdoutBytesReceived: cache.stdoutBytesReceived,
+        stderrBytesReceived: cache.stderrBytesReceived,
+      });
     });
 
-    if (child.stdin) {
-      child.stdin.on("error", () => {});
-      child.stdin.write("sync run\n");
+    cache.processState = "launching_sync";
+    if (!writeLine("sync run")) {
+      failSession("failed", "Cannot write sync run: zingo-cli stdin is not writable.");
     }
-
-    pollTimer = setInterval(() => {
-      if (!savingAndExiting && !finished && child.stdin && child.stdin.writable) {
-        child.stdin.write("sync poll\n");
-      }
-    }, 1000);
   });
 }
 
-async function syncWallet(network, { timeoutMs = INCREMENTAL_SYNC_TIMEOUT_MS } = {}) {
+async function syncWallet(network, { timeoutMs = INCREMENTAL_SYNC_TIMEOUT_MS, syncOpts = {} } = {}) {
   const { baseArgs } = await ensureWalletInitialized(network);
   try {
-    return await runPepperSyncSession(network, baseArgs, timeoutMs);
+    return await runPepperSyncSession(network, baseArgs, timeoutMs, syncOpts);
   } catch (err) {
-    if (/timed out/i.test(err?.message || "") || !/UNSUPPORTED_SYNC_RUN/i.test(err?.message || "")) {
-      if (isGrpcTransportError(err) || /timed out/i.test(err?.message || "")) {
-        throw err;
-      }
-    }
     if (!/UNSUPPORTED_SYNC_RUN/i.test(err?.message || "")) {
       throw err;
     }
@@ -981,17 +1400,17 @@ function parseBalances(balanceJson) {
 
   const saplingConfirmed = Number(
     b.confirmed_sapling_balance ??
-      b.spendable_sapling_balance ??
-      b.verified_sapling_balance ??
-      b.sapling_balance ??
-      0
+    b.spendable_sapling_balance ??
+    b.verified_sapling_balance ??
+    b.sapling_balance ??
+    0
   );
   const saplingSpendable = Number(b.spendable_sapling_balance ?? saplingConfirmed);
   const saplingUnconfirmed = Number(
     b.unconfirmed_sapling_balance ??
-      b.unverified_sapling_balance ??
-      b.pending_sapling_balance ??
-      0
+    b.unverified_sapling_balance ??
+    b.pending_sapling_balance ??
+    0
   );
   const saplingTotal = Number(
     b.total_sapling_balance ?? saplingConfirmed + saplingUnconfirmed
@@ -1036,10 +1455,10 @@ function parseAddresses(addressesJson, _rawStdout, network) {
   const list = Array.isArray(addressesJson)
     ? addressesJson
     : addressesJson && Array.isArray(addressesJson.addresses)
-    ? addressesJson.addresses
-    : addressesJson && typeof addressesJson === "object"
-    ? [addressesJson]
-    : [];
+      ? addressesJson.addresses
+      : addressesJson && typeof addressesJson === "object"
+        ? [addressesJson]
+        : [];
 
   for (const entry of list) {
     if (typeof entry === "string") {
@@ -1288,33 +1707,69 @@ function parseBlockHeight(parsed, rawStdout) {
 function isBalancePayload(val) {
   return Boolean(
     val &&
-      typeof val === "object" &&
-      !Array.isArray(val) &&
-      ("confirmed_orchard_balance" in val ||
-        "unconfirmed_orchard_balance" in val ||
-        "spendable_orchard_balance" in val ||
-        "total_orchard_balance" in val ||
-        "confirmed_sapling_balance" in val ||
-        "total_sapling_balance" in val ||
-        "confirmed_transparent_balance" in val)
+    typeof val === "object" &&
+    !Array.isArray(val) &&
+    ("confirmed_orchard_balance" in val ||
+      "unconfirmed_orchard_balance" in val ||
+      "spendable_orchard_balance" in val ||
+      "total_orchard_balance" in val ||
+      "confirmed_sapling_balance" in val ||
+      "total_sapling_balance" in val ||
+      "confirmed_transparent_balance" in val)
   );
 }
 
 function isValueTransfersPayload(val) {
   if (!val) return false;
   if (Array.isArray(val)) {
-    return (
-      val.length === 0 ||
-      val.some(
-        (item) =>
-          item &&
-          typeof item === "object" &&
-          ("txid" in item || "transaction_id" in item) &&
-          ("kind" in item || "blockheight" in item || "status" in item || "value" in item)
-      )
+    return val.every(
+      (item) =>
+        item &&
+        typeof item === "object" &&
+        !Array.isArray(item) &&
+        ("txid" in item || "transaction_id" in item || "tx_id" in item) &&
+        ("kind" in item || "blockheight" in item || "status" in item || "value" in item || "amount" in item)
     );
   }
-  return typeof val === "object" && Array.isArray(val.value_transfers);
+  return (
+    typeof val === "object" &&
+    !Array.isArray(val) &&
+    Array.isArray(val.value_transfers) &&
+    val.value_transfers.every(
+      (item) =>
+        item &&
+        typeof item === "object" &&
+        !Array.isArray(item) &&
+        ("txid" in item || "transaction_id" in item || "tx_id" in item)
+    )
+  );
+}
+
+function collectNonJsonText(clean, spans) {
+  const parts = [];
+  let cursor = 0;
+  for (const s of spans) {
+    if (s.start > cursor) {
+      parts.push(clean.slice(cursor, s.start));
+    }
+    cursor = s.end;
+  }
+  if (cursor < clean.length) {
+    parts.push(clean.slice(cursor));
+  }
+  return parts.join("\n");
+}
+
+function parseStandaloneHeightFromText(text) {
+  const lines = String(text || "").split(/\r?\n/);
+  for (let idx = lines.length - 1; idx >= 0; idx -= 1) {
+    const t = lines[idx].trim();
+    if (/^\d+$/.test(t)) {
+      const n = Number(t);
+      if (Number.isFinite(n) && n >= 0) return n;
+    }
+  }
+  return null;
 }
 
 async function readAddressesAndBalance(network) {
@@ -1326,141 +1781,294 @@ async function readAddressesAndBalance(network) {
 
   const balOut = await execWalletCommand(network, ["balance"], { nosync: true });
   const balValues = extractAllJsonValues(balOut.stdout);
-  const balJson = balValues.find(isBalancePayload) || extractJsonPayload(balOut.stdout);
+  const balJson = balValues.find(isBalancePayload) || null;
   if (balJson) {
-    cache.balances = parseBalances(balJson);
+    const nextBalances = parseBalances(balJson);
+    if (Number.isFinite(nextBalances.totalShieldedZatoshis)) {
+      cache.balances = nextBalances;
+      return true;
+    }
   }
+  return false;
+}
+
+async function readPreSyncStatusIntoCache(network) {
+  const cache = walletCache[network];
+  const { baseArgs } = await ensureWalletInitialized(network);
+  const out = await runZingoCli(["--nosync", ...baseArgs], {
+    stdinCommands: "sync status\ninfo\nheight\nquit\n",
+    timeoutMs: Math.min(20_000, COMMAND_TIMEOUT_MS),
+    network,
+  });
+  const { spans, clean } = extractCompletedJsonSpans(out.stdout);
+  let tipHeight = null;
+  let scannedHeight = null;
+  let scanRanges = null;
+
+  for (const s of spans) {
+    const val = s.value;
+    if (!val || typeof val !== "object" || Array.isArray(val)) continue;
+    if (Array.isArray(val.scan_ranges) && scanRanges === null) {
+      scanRanges = val.scan_ranges;
+    }
+    if ("latest_block_height" in val && typeof val.latest_block_height === "number" && val.latest_block_height > 0) {
+      tipHeight = val.latest_block_height;
+    } else {
+      const candidate = val.synced_to_height ?? val.wallet_height ?? val.height;
+      if (typeof candidate === "number" && Number.isFinite(candidate) && candidate >= 0) {
+        scannedHeight = candidate;
+      }
+    }
+  }
+  if (scannedHeight === null) {
+    scannedHeight = parseStandaloneHeightFromText(collectNonJsonText(clean, spans));
+  }
+  if (tipHeight !== null) cache.chainTipHeight = tipHeight;
+  if (scannedHeight !== null) {
+    cache.walletScannedHeight = scannedHeight;
+    cache.blockHeight = scannedHeight;
+  }
+  if (scanRanges !== null) cache.scanRanges = scanRanges;
+}
+
+function computeSyncTimeoutMs(network, { recreated = false, walletExistedBeforeSync = true, cache = walletCache[network] } = {}) {
+  if (recreated || !walletExistedBeforeSync) {
+    return INITIAL_SYNC_TIMEOUT_MS;
+  }
+  const c = cache || walletCache[network];
+  if (!c) return EXISTING_WALLET_CATCHUP_TIMEOUT_MS;
+
+  const hasRemainingRanges = Array.isArray(c.scanRanges) && c.scanRanges.length > 0;
+  if (!c.synced || !c.lastSyncedAt || hasRemainingRanges) {
+    return EXISTING_WALLET_CATCHUP_TIMEOUT_MS;
+  }
+
+  if (
+    typeof c.chainTipHeight !== "number" ||
+    !Number.isFinite(c.chainTipHeight) ||
+    typeof c.walletScannedHeight !== "number" ||
+    !Number.isFinite(c.walletScannedHeight)
+  ) {
+    // Insufficient height data to confirm wallet is caught up; preserve conservative catch-up timeout
+    return EXISTING_WALLET_CATCHUP_TIMEOUT_MS;
+  }
+
+  const lag = c.chainTipHeight - c.walletScannedHeight;
+  if (lag > CATCHUP_LAG_BLOCKS) {
+    return EXISTING_WALLET_CATCHUP_TIMEOUT_MS;
+  }
+
+  return INCREMENTAL_SYNC_TIMEOUT_MS;
 }
 
 async function readWalletStateIntoCache(network) {
   const cache = walletCache[network];
-  const { baseArgs } = await ensureWalletInitialized(network);
+  try {
+    const { cfg, baseArgs } = await ensureWalletInitialized(network);
 
-  if (!cache.addresses.unifiedAddress) {
-    const addrOut = await execWalletCommand(network, ["addresses"], { nosync: true });
-    cache.addresses = parseAddresses(extractJsonPayload(addrOut.stdout), addrOut.stdout, network);
-  }
-
-  // Run fast single-process --nosync batch read (< 300ms) for balance, value_transfers, summaries, notes, height, sync status, and info
-  const batchOut = await runZingoCli(["--nosync", ...baseArgs], {
-    stdinCommands: "balance\nvalue_transfers\nsummaries\nnotes\nheight\nsync status\ninfo\nquit\n",
-    timeoutMs: COMMAND_TIMEOUT_MS,
-    network,
-  });
-
-  const parsedValues = extractAllJsonValues(batchOut.stdout);
-  let balanceJson = null;
-  let valueTransfersList = null;
-  let syncStatusJson = null;
-  let infoJson = null;
-  const rawEntries = [];
-
-  for (const val of parsedValues) {
-    if (isBalancePayload(val) && !balanceJson) {
-      balanceJson = val;
-      continue;
+    if (!cache.addresses.unifiedAddress) {
+      const addrOut = await execWalletCommand(network, ["addresses"], { nosync: true });
+      cache.addresses = parseAddresses(extractJsonPayload(addrOut.stdout), addrOut.stdout, network);
     }
 
-    const h = parseBlockHeight(val, "");
-    if (h && h > 1000 && (!cache.blockHeight || h > cache.blockHeight)) {
-      cache.blockHeight = h;
+    // Run fast single-process --nosync batch read (< 300ms) for balance, value_transfers, summaries, notes, sync status, info, and height
+    const batchOut = await runZingoCli(["--nosync", ...baseArgs], {
+      stdinCommands: "balance\nvalue_transfers\nsummaries\nnotes\nsync status\ninfo\nheight\nquit\n",
+      timeoutMs: COMMAND_TIMEOUT_MS,
+      network,
+    });
+
+    const { spans, clean } = extractCompletedJsonSpans(batchOut.stdout);
+    const nonJsonAll = collectNonJsonText(clean, spans);
+    if (
+      /^\s*(?:unknown|unrecognized)\s+command/im.test(`${nonJsonAll}\n${batchOut.stderr || ""}`)
+    ) {
+      throw new Error(
+        `zingo-cli rejected wallet state command: ${formatOutputSnippet(nonJsonAll || batchOut.stderr)}`
+      );
     }
 
-    if (Array.isArray(val)) {
-      if (valueTransfersList === null && isValueTransfersPayload(val)) {
-        valueTransfersList = val;
-      }
-      rawEntries.push(...val);
-      continue;
+    const balanceIdx = spans.findIndex((s) => isBalancePayload(s.value));
+    if (balanceIdx < 0) {
+      throw new Error("zingo-cli wallet read failed: missing valid balance JSON.");
+    }
+    const balanceSpan = spans[balanceIdx];
+    const balanceJson = balanceSpan.value;
+    const nextBalances = parseBalances(balanceJson);
+    if (!Number.isFinite(nextBalances.totalShieldedZatoshis)) {
+      throw new Error("zingo-cli wallet read failed: invalid numeric balance values.");
     }
 
-    if (val && typeof val === "object") {
-      if (
-        !syncStatusJson &&
-        ("scan_ranges" in val ||
-          "percentage_total_blocks_scanned" in val ||
-          "sync_id" in val ||
-          "in_progress" in val)
-      ) {
-        syncStatusJson = val;
-      }
-      if (
-        !infoJson &&
-        ("latest_block_height" in val ||
-          "chain_name" in val ||
-          "version" in val ||
-          "birthday" in val)
-      ) {
-        infoJson = val;
-      }
-      if (Array.isArray(val.value_transfers) && valueTransfersList === null) {
-        valueTransfersList = val.value_transfers;
-      }
-      const items = collectRawEntries(val);
-      if (items.length > 0) {
-        rawEntries.push(...items);
-      }
+    // Validate the actual value_transfers response immediately following balance (never fall back to notes [])
+    const vtSpan = spans[balanceIdx + 1] || null;
+    const gapBetweenBalanceAndVt = clean.slice(
+      balanceSpan.end,
+      vtSpan ? vtSpan.start : clean.length
+    );
+    if (
+      /(?:^\s*error\b|error\s*:|failed\s+to|corrupt|invalid)/im.test(gapBetweenBalanceAndVt)
+    ) {
+      throw new Error("zingo-cli wallet read failed: invalid value_transfers output.");
     }
-  }
+    if (!vtSpan || !isValueTransfersPayload(vtSpan.value)) {
+      throw new Error("zingo-cli wallet read failed: missing valid value_transfers JSON.");
+    }
+    const valueTransfersList = Array.isArray(vtSpan.value)
+      ? vtSpan.value
+      : vtSpan.value.value_transfers;
 
-  cache.syncStateRange =
-    syncStatusJson || infoJson
-      ? {
-          syncStatus: syncStatusJson || null,
-          info: infoJson || null,
+    let syncStatusJson = null;
+    let infoJson = null;
+    let nextChainTipHeight = null;
+    let scannedHeight = null;
+    const rawEntries = [];
+
+    for (let idx = balanceIdx + 1; idx < spans.length; idx += 1) {
+      const val = spans[idx].value;
+
+      if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
+        scannedHeight = val;
+        continue;
+      }
+
+      if (Array.isArray(val)) {
+        rawEntries.push(...val);
+        continue;
+      }
+
+      if (val && typeof val === "object") {
+        if (!syncStatusJson && isSyncPollStatus(val)) {
+          syncStatusJson = val;
         }
-      : null;
-  cache.walletBirthday = readRecordedBirthday(getNetworkConfig(network).dataDir);
+        if (
+          !infoJson &&
+          ("latest_block_height" in val ||
+            "chain_name" in val ||
+            "version" in val ||
+            "birthday" in val)
+        ) {
+          infoJson = val;
+          if (typeof val.latest_block_height === "number" && val.latest_block_height > 0) {
+            nextChainTipHeight = val.latest_block_height;
+          }
+        }
+        // Genuine wallet scanned height: never read info.latest_block_height as walletScannedHeight
+        if (!("latest_block_height" in val)) {
+          const candidate = val.synced_to_height ?? val.wallet_height ?? val.height;
+          if (typeof candidate === "number" && Number.isFinite(candidate) && candidate >= 0) {
+            scannedHeight = candidate;
+          }
+        }
+        const items = collectRawEntries(val);
+        if (items.length > 0) {
+          rawEntries.push(...items);
+        }
+      }
+    }
 
-  if (balanceJson) {
-    cache.balances = parseBalances(balanceJson);
-  } else {
-    await readAddressesAndBalance(network).catch(() => {});
+    if (scannedHeight === null) {
+      scannedHeight = parseStandaloneHeightFromText(nonJsonAll);
+    }
+
+    if (!infoJson || nextChainTipHeight === null) {
+      throw new Error("zingo-cli wallet read failed: missing valid info/latest_block_height JSON.");
+    }
+    if (scannedHeight === null) {
+      throw new Error("zingo-cli wallet read failed: missing valid wallet height response.");
+    }
+
+    const confirmationRefHeight = nextChainTipHeight ?? scannedHeight;
+    const nextTransactions = mergeNormalizedTransactions(rawEntries, confirmationRefHeight);
+    const nextValueTransfersCount = valueTransfersList.length;
+
+    const compactTransfers = valueTransfersList.map((t) => ({
+      txid: t.txid || t.transaction_id || null,
+      kind: t.kind || null,
+      value: Number(t.value ?? t.amount ?? 0),
+      status: t.status || null,
+      blockheight: t.blockheight ?? t.block_height ?? t.blockHeight ?? null,
+    }));
+
+    const rawBal = balanceJson || {};
+    const compactBalance = {
+      confirmed_orchard: Number(rawBal.confirmed_orchard_balance ?? rawBal.spendable_orchard_balance ?? 0),
+      unconfirmed_orchard: Number(rawBal.unconfirmed_orchard_balance ?? 0),
+      total_orchard: Number(rawBal.total_orchard_balance ?? 0),
+      confirmed_sapling: Number(rawBal.confirmed_sapling_balance ?? rawBal.spendable_sapling_balance ?? 0),
+      unconfirmed_sapling: Number(rawBal.unconfirmed_sapling_balance ?? 0),
+      total_sapling: Number(rawBal.total_sapling_balance ?? 0),
+    };
+
+    const diagnosticSummary = JSON.stringify({
+      value_transfers: compactTransfers,
+      balance: compactBalance,
+    });
+
+    // Compute updated sync metadata cleanly before committing snapshot
+    let nextScanRanges = cache.scanRanges;
+    let nextTotalBlocksScanned = cache.totalBlocksScanned;
+    let nextSyncProgress = cache.syncProgress;
+    if (syncStatusJson) {
+      if (Array.isArray(syncStatusJson.scan_ranges)) {
+        nextScanRanges = syncStatusJson.scan_ranges;
+      }
+      const scannedCount = Number(
+        syncStatusJson.total_blocks_scanned ?? syncStatusJson.synced_blocks ?? NaN
+      );
+      if (Number.isFinite(scannedCount)) {
+        nextTotalBlocksScanned = scannedCount;
+      }
+      const pct = Number(syncStatusJson.percentage_total_blocks_scanned ?? NaN);
+      nextSyncProgress = {
+        ...(cache.syncProgress || {}),
+        percent: Number.isFinite(pct) ? Number(pct.toFixed(2)) : cache.syncProgress?.percent ?? null,
+        scannedBlocks: Number.isFinite(scannedCount)
+          ? scannedCount
+          : cache.syncProgress?.scannedBlocks ?? null,
+        remainingRanges: Array.isArray(syncStatusJson.scan_ranges)
+          ? syncStatusJson.scan_ranges.length
+          : cache.syncProgress?.remainingRanges ?? null,
+        inProgress:
+          typeof syncStatusJson.in_progress === "boolean"
+            ? syncStatusJson.in_progress
+            : cache.syncProgress?.inProgress ?? null,
+      };
+    }
+
+    // Atomic commit: only mutate cache after every required validation passes
+    cache.balances = nextBalances;
+    cache.chainTipHeight = nextChainTipHeight;
+    cache.walletScannedHeight = scannedHeight;
+    cache.blockHeight = scannedHeight;
+    cache.scanRanges = nextScanRanges;
+    cache.totalBlocksScanned = nextTotalBlocksScanned;
+    cache.syncProgress = nextSyncProgress;
+    cache.syncStateRange = {
+      syncStatus: syncStatusJson || null,
+      info: infoJson,
+    };
+    cache.walletBirthday = readRecordedBirthday(cfg.dataDir);
+    cache.transactions = nextTransactions;
+    cache.valueTransfersCount = nextValueTransfersCount;
+    cache.lastWalletReadSnippet = diagnosticSummary.slice(0, 600);
+    cache.lastWalletRefreshAt = new Date().toISOString();
+    cache.cacheRefreshOk = true;
+
+    console.log(
+      `[trustpay-shielded-relayer] ${network} wallet read (transfers=${cache.valueTransfersCount}, totalShielded=${cache.balances.totalShieldedZatoshis}):`,
+      cache.lastWalletReadSnippet
+    );
+  } catch (err) {
+    cache.cacheRefreshOk = false;
+    cache.synced = false;
+    throw err;
   }
-
-  if (!cache.blockHeight) {
-    const h = parseBlockHeight(null, batchOut.stdout);
-    if (h) cache.blockHeight = h;
-  }
-
-  cache.transactions = mergeNormalizedTransactions(rawEntries, cache.blockHeight);
-  cache.valueTransfersCount =
-    valueTransfersList !== null ? valueTransfersList.length : cache.transactions.length;
-
-  const compactTransfers = (valueTransfersList ?? cache.transactions).map((t) => ({
-    txid: t.txid || t.transaction_id || null,
-    kind: t.kind || null,
-    value: Number(t.value ?? t.amount ?? 0),
-    status: t.status || null,
-    blockheight: t.blockheight ?? t.block_height ?? t.blockHeight ?? null,
-  }));
-
-  const rawBal = balanceJson || cache.balances.raw || {};
-  const compactBalance = {
-    confirmed_orchard: Number(rawBal.confirmed_orchard_balance ?? rawBal.spendable_orchard_balance ?? 0),
-    unconfirmed_orchard: Number(rawBal.unconfirmed_orchard_balance ?? 0),
-    total_orchard: Number(rawBal.total_orchard_balance ?? 0),
-    confirmed_sapling: Number(rawBal.confirmed_sapling_balance ?? rawBal.spendable_sapling_balance ?? 0),
-    unconfirmed_sapling: Number(rawBal.unconfirmed_sapling_balance ?? 0),
-    total_sapling: Number(rawBal.total_sapling_balance ?? 0),
-  };
-
-  const diagnosticSummary =
-    balanceJson !== null || valueTransfersList !== null || cache.transactions.length > 0
-      ? JSON.stringify({
-          value_transfers: compactTransfers,
-          balance: compactBalance,
-        })
-      : stripAnsiAndControl(batchOut.stdout).trim();
-
-  cache.lastWalletReadSnippet = diagnosticSummary.slice(0, 600);
-  console.log(
-    `[trustpay-shielded-relayer] ${network} wallet read (transfers=${cache.valueTransfersCount}, totalShielded=${cache.balances.totalShieldedZatoshis}):`,
-    cache.lastWalletReadSnippet
-  );
 }
 
-async function syncWalletWithFallback(network, { timeoutMs = INCREMENTAL_SYNC_TIMEOUT_MS } = {}) {
+async function syncWalletWithFallback(
+  network,
+  { timeoutMs = INCREMENTAL_SYNC_TIMEOUT_MS, syncOpts = {} } = {}
+) {
   const candidates = serverCandidates[network];
   let lastErr = null;
 
@@ -1468,8 +2076,7 @@ async function syncWalletWithFallback(network, { timeoutMs = INCREMENTAL_SYNC_TI
     const currentUrl = getNetworkConfig(network).server;
     walletCache[network].lightwalletdUrl = currentUrl;
     try {
-      await syncWallet(network, { timeoutMs });
-      return currentUrl;
+      return await syncWallet(network, { timeoutMs, syncOpts });
     } catch (err) {
       lastErr = err;
       if (!isGrpcTransportError(err) || attempt === candidates.length - 1) {
@@ -1486,7 +2093,7 @@ async function syncWalletWithFallback(network, { timeoutMs = INCREMENTAL_SYNC_TI
   throw lastErr || new Error(`All lightwalletd endpoints failed for ${network}.`);
 }
 
-async function syncAndRefreshCache(network) {
+async function syncAndRefreshCache(network, { syncOpts = {} } = {}) {
   const cache = walletCache[network];
   if (!cache.configured) return;
 
@@ -1502,25 +2109,43 @@ async function syncAndRefreshCache(network) {
   try {
     await enqueueNetworkTask(network, async () => {
       const { recreated } = await ensureWalletInitialized(network);
-      const effectiveTimeoutMs =
-        recreated || !walletExistedBeforeSync
-          ? INITIAL_SYNC_TIMEOUT_MS
-          : INCREMENTAL_SYNC_TIMEOUT_MS;
-      // Populate derived vaultAddress immediately so /health displays it even before initial sync finishes
-      await readAddressesAndBalance(network).catch(() => {});
-      await syncWalletWithFallback(network, { timeoutMs: effectiveTimeoutMs });
+      // Populate derived vaultAddress immediately so /health displays it before scan finishes
+      if (!cache.addresses.unifiedAddress) {
+        await readAddressesAndBalance(network).catch(() => {});
+      }
+      if (
+        walletExistedBeforeSync &&
+        !recreated &&
+        (cache.walletScannedHeight === null || cache.chainTipHeight === null)
+      ) {
+        await readPreSyncStatusIntoCache(network).catch(() => {});
+      }
+      const effectiveTimeoutMs = computeSyncTimeoutMs(network, {
+        recreated,
+        walletExistedBeforeSync,
+        cache,
+      });
+      const syncResult = await syncWalletWithFallback(network, {
+        timeoutMs: effectiveTimeoutMs,
+        syncOpts,
+      });
       await readWalletStateIntoCache(network);
       cache.walletPersisted = hasPersistedWallet(cfg.dataDir);
-      const remainingRanges = cache.syncStateRange?.syncStatus?.scan_ranges;
+      const remainingRanges = cache.scanRanges ?? cache.syncStateRange?.syncStatus?.scan_ranges;
       const scanRangesCleared = !(Array.isArray(remainingRanges) && remainingRanges.length > 0);
-      cache.synced = scanRangesCleared;
-      if (scanRangesCleared) {
+      const allDone =
+        Boolean(syncResult?.scanCompleted) &&
+        cache.cacheRefreshOk === true &&
+        scanRangesCleared;
+      cache.synced = allDone;
+      if (allDone) {
         cache.lastSyncedAt = new Date().toISOString();
         cache.lastSyncedMs = Date.now();
         cache.lastError = null;
       }
     });
   } catch (err) {
+    cache.synced = false;
     cache.lastError = err instanceof Error ? err.message : String(err);
     console.warn(`[trustpay-shielded-relayer] ${network} background sync warning:`, cache.lastError);
   } finally {
@@ -1532,6 +2157,7 @@ async function syncAndRefreshCache(network) {
 }
 
 function triggerBackgroundSync(network) {
+  if (!DATA_DIR_STATE.available) return;
   const cache = walletCache[network];
   if (!cache?.configured || cache.isSyncing || syncScheduled[network]) {
     return;
@@ -1540,66 +2166,54 @@ function triggerBackgroundSync(network) {
   void syncAndRefreshCache(network);
 }
 
-async function performRescan(network, requestedBirthday) {
+async function performRescan(network, _requestedBirthday, { syncOpts = {} } = {}) {
   const cache = walletCache[network];
   if (!cache.configured) {
     throw new Error(`ZCASH_${network.toUpperCase()}_VAULT_SEED is not configured on the relayer.`);
   }
 
   const cfg = getNetworkConfig(network);
-  const parsedBirthday =
-    requestedBirthday !== undefined && requestedBirthday !== null && /^\d+$/.test(String(requestedBirthday).trim())
-      ? String(requestedBirthday).trim()
-      : cfg.birthday || null;
-
-  cache.isSyncing = true;
-  cache.syncStartedMs = Date.now();
-  cache.syncStartedAt = new Date(cache.syncStartedMs).toISOString();
-  cache.syncDurationMs = 0;
-
   try {
     await enqueueNetworkTask(network, async () => {
-      if (parsedBirthday && cfg.seed) {
-        clearPersistedWalletFiles(cfg.dataDir);
-        await ensureWalletInitialized(network, {
-          overrideBirthday: parsedBirthday,
-          forceRecreate: true,
-        });
-        await readAddressesAndBalance(network).catch(() => {});
-        await syncWalletWithFallback(network, { timeoutMs: INITIAL_SYNC_TIMEOUT_MS });
-      } else {
-        await ensureWalletInitialized(network);
-        await readAddressesAndBalance(network).catch(() => {});
-        try {
-          await execWalletCommand(network, ["rescan"], {
-            nosync: true,
-            extraCommands: ["sync poll"],
-            includeSave: true,
-            timeoutMs: INITIAL_SYNC_TIMEOUT_MS,
-          });
-        } catch (err) {
-          if (/timed out/i.test(err?.message || "")) throw err;
-          await execWalletCommand(network, ["rescan"], {
-            waitsync: true,
-            includeSave: true,
-            timeoutMs: INITIAL_SYNC_TIMEOUT_MS,
-          }).catch(() => {});
-          await syncWalletWithFallback(network, { timeoutMs: INITIAL_SYNC_TIMEOUT_MS });
-        }
-      }
+      cache.isSyncing = true;
+      cache.syncStartedMs = Date.now();
+      cache.syncStartedAt = new Date(cache.syncStartedMs).toISOString();
+      cache.syncDurationMs = 0;
 
+      // Strictly non-destructive: preserve persisted wallet files and execute in-place rescan + PepperSync
+      await ensureWalletInitialized(network);
+      if (!cache.addresses.unifiedAddress) {
+        await readAddressesAndBalance(network).catch(() => {});
+      }
+      try {
+        await execWalletCommand(network, ["rescan"], {
+          nosync: true,
+          timeoutMs: COMMAND_TIMEOUT_MS,
+        });
+      } catch (rescanErr) {
+        if (/timed out/i.test(rescanErr?.message || "")) throw rescanErr;
+      }
+      const syncResult = await syncWalletWithFallback(network, {
+        timeoutMs: INITIAL_SYNC_TIMEOUT_MS,
+        syncOpts,
+      });
       await readWalletStateIntoCache(network);
       cache.walletPersisted = hasPersistedWallet(cfg.dataDir);
-      const remainingRanges = cache.syncStateRange?.syncStatus?.scan_ranges;
+      const remainingRanges = cache.scanRanges ?? cache.syncStateRange?.syncStatus?.scan_ranges;
       const scanRangesCleared = !(Array.isArray(remainingRanges) && remainingRanges.length > 0);
-      cache.synced = scanRangesCleared;
-      if (scanRangesCleared) {
+      const allDone =
+        Boolean(syncResult?.scanCompleted) &&
+        cache.cacheRefreshOk === true &&
+        scanRangesCleared;
+      cache.synced = allDone;
+      if (allDone) {
         cache.lastSyncedAt = new Date().toISOString();
         cache.lastSyncedMs = Date.now();
         cache.lastError = null;
       }
     });
   } catch (err) {
+    cache.synced = false;
     cache.lastError = err instanceof Error ? err.message : String(err);
     console.warn(`[trustpay-shielded-relayer] ${network} rescan error:`, cache.lastError);
     throw err;
@@ -1621,11 +2235,11 @@ function findMatchingDepositInCache(network, { expectedZats, cleanTxid, expected
 
     const valueZats = Number(
       entry.value ??
-        entry.amount ??
-        entry.received_amount ??
-        entry.orchard_value ??
-        entry.sapling_value ??
-        0
+      entry.amount ??
+      entry.received_amount ??
+      entry.orchard_value ??
+      entry.sapling_value ??
+      0
     );
     const confirmations = Number(
       entry.confirmations ?? (entry.unconfirmed === true || entry.status === "pending" ? 0 : 1)
@@ -1706,6 +2320,7 @@ function formatNetworkHealth(cache) {
     cache.isSyncing && cache.syncStartedMs
       ? Date.now() - cache.syncStartedMs
       : cache.syncDurationMs;
+  const msSinceLastStdout = cache.lastStdoutMs ? Math.max(0, Date.now() - cache.lastStdoutMs) : null;
   return {
     configured: cache.configured,
     dataDir: cache.dataDir,
@@ -1714,12 +2329,25 @@ function formatNetworkHealth(cache) {
     initialized: cache.initialized,
     synced: cache.synced,
     isSyncing: cache.isSyncing,
+    processState: cache.processState,
+    ptyEnabled: Boolean(PTY_SCRIPT_BIN),
     syncStartedAt: cache.syncStartedAt,
     syncDurationMs: liveDuration,
     syncProgress: cache.syncProgress,
     syncStateRange: cache.syncStateRange || null,
     lastSyncedAt: cache.lastSyncedAt,
-    blockHeight: cache.blockHeight,
+    lastWalletRefreshAt: cache.lastWalletRefreshAt,
+    cacheRefreshOk: cache.cacheRefreshOk,
+    lastCommandSent: cache.lastCommandSent,
+    lastCommandCompleted: cache.lastCommandCompleted,
+    stdoutBytesReceived: cache.stdoutBytesReceived,
+    stderrBytesReceived: cache.stderrBytesReceived,
+    msSinceLastStdout,
+    chainTipHeight: cache.chainTipHeight,
+    walletScannedHeight: cache.walletScannedHeight,
+    scanRanges: cache.scanRanges,
+    totalBlocksScanned: cache.totalBlocksScanned,
+    blockHeight: cache.walletScannedHeight ?? null,
     lightwalletdUrl: cache.lightwalletdUrl,
     vaultAddress: cache.addresses?.unifiedAddress || null,
     saplingAddress: cache.addresses?.saplingAddress || null,
@@ -1746,27 +2374,40 @@ app.get("/health", (_req, res) => {
       .filter(Boolean)
       .sort()
       .pop() || null;
-  const activeBlockHeight =
-    walletCache.testnet.blockHeight ?? walletCache.mainnet.blockHeight ?? null;
 
   const activeCache = walletCache.testnet.configured
     ? walletCache.testnet
     : walletCache.mainnet;
   const activeHealth = formatNetworkHealth(activeCache);
 
-  res.json({
-    ok: true,
+  res.status(DATA_DIR_STATE.available ? 200 : 503).json({
+    ok: DATA_DIR_STATE.available,
     service: "trustpay-zcash-shielded-relayer",
     dataDir: DATA_DIR,
+    dataDirAvailable: DATA_DIR_STATE.available,
+    ptyEnabled: Boolean(PTY_SCRIPT_BIN),
     walletPersisted: activeHealth.walletPersisted,
     walletBirthday: activeHealth.walletBirthday,
-    synced: allSynced,
+    synced: DATA_DIR_STATE.available && allSynced,
+    isSyncing: activeHealth.isSyncing,
+    processState: activeHealth.processState,
     syncStartedAt: activeHealth.syncStartedAt,
     syncDurationMs: activeHealth.syncDurationMs,
     syncProgress: activeHealth.syncProgress,
     syncStateRange: activeHealth.syncStateRange,
     lastSyncedAt: latestSyncedAt,
-    blockHeight: activeBlockHeight,
+    lastWalletRefreshAt: activeHealth.lastWalletRefreshAt,
+    cacheRefreshOk: activeHealth.cacheRefreshOk,
+    lastCommandSent: activeHealth.lastCommandSent,
+    lastCommandCompleted: activeHealth.lastCommandCompleted,
+    stdoutBytesReceived: activeHealth.stdoutBytesReceived,
+    stderrBytesReceived: activeHealth.stderrBytesReceived,
+    msSinceLastStdout: activeHealth.msSinceLastStdout,
+    chainTipHeight: activeHealth.chainTipHeight,
+    walletScannedHeight: activeHealth.walletScannedHeight,
+    scanRanges: activeHealth.scanRanges,
+    totalBlocksScanned: activeHealth.totalBlocksScanned,
+    blockHeight: activeHealth.walletScannedHeight,
     lightwalletdUrl: activeHealth.lightwalletdUrl,
     vaultAddress: activeHealth.vaultAddress,
     shieldedBalanceZatoshis: activeHealth.shieldedBalanceZatoshis,
@@ -1776,6 +2417,7 @@ app.get("/health", (_req, res) => {
     recentTxIds: activeHealth.recentTxIds,
     lastWalletReadSnippet: activeHealth.lastWalletReadSnippet,
     lastOutputSnippet: activeHealth.lastOutputSnippet,
+    lastError: activeHealth.lastError || DATA_DIR_STATE.error || null,
     networks: {
       testnet: formatNetworkHealth(walletCache.testnet),
       mainnet: formatNetworkHealth(walletCache.mainnet),
@@ -1869,7 +2511,7 @@ async function handleRescan(req, res) {
       ? Number(String(birthday).trim())
       : null;
 
-  void performRescan(network, parsedBirthday).catch(() => {});
+  void performRescan(network, parsedBirthday).catch(() => { });
 
   return res.status(202).json({
     ok: true,
@@ -1943,55 +2585,8 @@ async function handleVerifyDeposit(req, res) {
     });
   }
 
-  // When already-synced cache misses and no sync is active, run immediate incremental sync + value_transfers refresh
-  if (!cache.isSyncing && cache.synced) {
-    cache.isSyncing = true;
-    cache.syncStartedMs = Date.now();
-    cache.syncStartedAt = new Date(cache.syncStartedMs).toISOString();
-    cache.syncDurationMs = 0;
-    try {
-      await enqueueNetworkTask(network, async () => {
-        await ensureWalletInitialized(network);
-        await syncWalletWithFallback(network, {
-          timeoutMs: Math.min(20_000, INCREMENTAL_SYNC_TIMEOUT_MS),
-        });
-        await readWalletStateIntoCache(network);
-        cache.walletPersisted = hasPersistedWallet(getNetworkConfig(network).dataDir);
-        const remainingRanges = cache.syncStateRange?.syncStatus?.scan_ranges;
-        const scanRangesCleared = !(Array.isArray(remainingRanges) && remainingRanges.length > 0);
-        cache.synced = scanRangesCleared;
-        if (scanRangesCleared) {
-          cache.lastSyncedAt = new Date().toISOString();
-          cache.lastSyncedMs = Date.now();
-          cache.lastError = null;
-        }
-      });
-    } catch (syncErr) {
-      cache.lastError = syncErr instanceof Error ? syncErr.message : String(syncErr);
-    } finally {
-      cache.syncDurationMs = cache.syncStartedMs ? Date.now() - cache.syncStartedMs : null;
-      cache.isSyncing = false;
-    }
-
-    match = findMatchingDepositInCache(network, {
-      expectedZats,
-      cleanTxid,
-      expectedMemo,
-      tolerance,
-      minConfirmations,
-    });
-
-    if (match) {
-      return res.json({
-        ok: true,
-        success: true,
-        ...match,
-        syncing: cache.isSyncing,
-        lastSyncedAt: cache.lastSyncedAt,
-        blockHeight: cache.blockHeight,
-      });
-    }
-  } else if (!cache.synced || Date.now() - cache.lastSyncedMs > SYNC_INTERVAL_MS) {
+  // Refresh cleanly via single background sync loop if cache is stale or unsynced (never spawn competing HTTP syncs)
+  if (!cache.synced || Date.now() - cache.lastSyncedMs > SYNC_INTERVAL_MS) {
     triggerBackgroundSync(network);
   }
 
@@ -2006,7 +2601,7 @@ async function handleVerifyDeposit(req, res) {
       retryAfterMs: 5000,
       network,
       lastSyncedAt: cache.lastSyncedAt,
-      blockHeight: cache.blockHeight,
+      blockHeight: cache.walletScannedHeight ?? cache.blockHeight,
     });
   }
 
@@ -2018,7 +2613,7 @@ async function handleVerifyDeposit(req, res) {
     syncing: false,
     network,
     lastSyncedAt: cache.lastSyncedAt,
-    blockHeight: cache.blockHeight,
+    blockHeight: cache.walletScannedHeight ?? cache.blockHeight,
     error: cleanTxid
       ? `Shielded transaction ${cleanTxid.slice(0, 12)}… was not received by the ${network} Escrow Vault.`
       : "No matching incoming shielded deposit detected yet.",
@@ -2078,8 +2673,8 @@ async function handleRelease(req, res) {
         addrCheck.shielded && typeof memo === "string" && memo.trim()
           ? memo.trim().slice(0, 500)
           : addrCheck.shielded && orderId
-          ? `TrustPay Escrow Payout (${orderId})`
-          : null;
+            ? `TrustPay Escrow Payout (${orderId})`
+            : null;
 
       let sendOut;
       try {
@@ -2110,7 +2705,7 @@ async function handleRelease(req, res) {
       }
 
       // Refresh cached balances after broadcast
-      await readWalletStateIntoCache(network).catch(() => {});
+      await readWalletStateIntoCache(network).catch(() => { });
       walletCache[network].lastSyncedAt = new Date().toISOString();
       walletCache[network].lastSyncedMs = Date.now();
 
@@ -2136,18 +2731,56 @@ async function handleRelease(req, res) {
 app.post("/api/release", handleRelease);
 app.post("/release", checkBearerAuth, handleRelease);
 
-app.listen(PORT, "0.0.0.0", () => {
-  console.log(`[trustpay-shielded-relayer] listening on port ${PORT}`);
-
-  for (const net of ["testnet", "mainnet"]) {
-    if (walletCache[net].configured) {
-      // Immediate startup sync
-      triggerBackgroundSync(net);
-
-      // Continuous 15-second background sync loop
-      setInterval(() => {
-        triggerBackgroundSync(net);
-      }, SYNC_INTERVAL_MS);
-    }
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
   }
-});
+}
+
+if (isMainModule()) {
+  app.listen(PORT, "0.0.0.0", () => {
+    console.log(`[trustpay-shielded-relayer] listening on port ${PORT}`);
+
+    if (!DATA_DIR_STATE.available) {
+      console.error(
+        `[trustpay-shielded-relayer] Skipping background wallet sync: ${DATA_DIR_STATE.error}`
+      );
+      return;
+    }
+
+    for (const net of ["testnet", "mainnet"]) {
+      if (walletCache[net].configured) {
+        // Immediate startup sync
+        triggerBackgroundSync(net);
+
+        // Continuous 15-second background sync loop
+        setInterval(() => {
+          triggerBackgroundSync(net);
+        }, SYNC_INTERVAL_MS);
+      }
+    }
+  });
+}
+
+export {
+  app,
+  walletCache,
+  resolveDataDir,
+  computeSyncTimeoutMs,
+  terminateChildSafely,
+  ensureWalletInitialized,
+  runPepperSyncSession,
+  syncWallet,
+  syncAndRefreshCache,
+  triggerBackgroundSync,
+  readWalletStateIntoCache,
+  formatNetworkHealth,
+  isPepperSyncComplete,
+  stripLeadingCommandEcho,
+  extractCompletedJsonValues,
+  extractCompletedJsonSpans,
+  shellQuoteArg,
+};
