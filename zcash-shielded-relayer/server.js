@@ -151,6 +151,9 @@ const EXISTING_WALLET_CATCHUP_TIMEOUT_MS = Number(
 const INCREMENTAL_SYNC_TIMEOUT_MS = Number(process.env.ZINGO_INCREMENTAL_SYNC_TIMEOUT_MS || 60_000);
 const CATCHUP_LAG_BLOCKS = Number(process.env.ZINGO_CATCHUP_LAG_BLOCKS || 100);
 const SYNC_INACTIVITY_TIMEOUT_MS = Number(process.env.ZINGO_SYNC_INACTIVITY_TIMEOUT_MS || 45_000);
+const SYNC_POLL_RESPONSE_TIMEOUT_MS = Number(
+  process.env.ZINGO_SYNC_POLL_RESPONSE_TIMEOUT_MS || 15_000
+);
 const SYNC_POLL_COOLDOWN_MS = Number(process.env.ZINGO_SYNC_POLL_COOLDOWN_MS || 1_500);
 const SYNC_INTERVAL_MS = Number(process.env.ZINGO_SYNC_INTERVAL_MS || 15_000);
 const MAX_STDIO_BUFFER_BYTES = Number(process.env.ZINGO_MAX_STDIO_BUFFER_BYTES || 65_536);
@@ -1132,12 +1135,35 @@ function isPepperSyncComplete(status, elapsedMs = 0, { consecutiveEmptyPolls = 0
   return false;
 }
 
+const REPL_PROMPT_PREFIX_RE =
+  /^(?:\([^)]*\)\s*|\[[^\]]*\]\s*|Block:\S+\s*|type\s+'help'\s*)*>>\s*/i;
+const REPL_BARE_PROMPT_RE =
+  /^(?:\([^)]*\)\s*|\[[^\]]*\]\s*|Block:\S+\s*|type\s+'help'\s*)*$/i;
+const REPL_RETURNED_PROMPT_RE =
+  /(?:^|\n)(?:\([^)]*\)\s*|\[[^\]]*\]\s*|Block:\S+\s*|type\s+'help'\s*)*>>[ \t]*$/i;
+
+function hasReturnedPtyPrompt(text) {
+  return REPL_RETURNED_PROMPT_RE.test(String(text || "").trimEnd());
+}
+
+function isPlainTextSyncIncomplete(nonEchoTail, rawTail = nonEchoTail) {
+  const cleanNonEcho = String(nonEchoTail || "");
+  const match = /\bsync\s+task\s+is\s+not\s+complete\.(?=\s|$)/i.exec(cleanNonEcho);
+  if (!match) return false;
+  const rawStr = String(rawTail || "");
+  const rawMatch = /\bsync\s+task\s+is\s+not\s+complete\.(?=\s|$)/i.exec(rawStr);
+  if (!rawMatch) return false;
+  const afterMatch = rawStr.slice(rawMatch.index + rawMatch[0].length);
+  return (
+    /[\r\n]/.test(afterMatch) ||
+    hasReturnedPtyPrompt(rawStr) ||
+    rawMatch.index + rawMatch[0].length === rawStr.trimEnd().length
+  );
+}
+
 function stripLeadingCommandEcho(text, cmd) {
   const escapedCmd = String(cmd || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const exactCmdRe = new RegExp(`^${escapedCmd}$`, "i");
-  // Strip interactive REPL prompt prefixes such as "(test) Block:4689000 (type 'help') >> " or ">> "
-  const promptPrefixRe = /^(?:\([^)]*\)\s*|Block:\S+\s*|type\s+'help'\s*)*>>\s*/i;
-  const barePromptRe = /^(?:\([^)]*\)\s*|Block:\S+\s*|type\s+'help'\s*)*$/i;
 
   const lines = String(text || "").split("\n");
   const filtered = [];
@@ -1147,11 +1173,11 @@ function stripLeadingCommandEcho(text, cmd) {
     let trimmed = line.trim();
     if (!trimmed) continue;
 
-    // Strip any prompt prefix before checking echoed commands or actual output
-    while (promptPrefixRe.test(trimmed)) {
-      trimmed = trimmed.replace(promptPrefixRe, "").trim();
+    // Strip any prompt prefix (e.g., "(test) Block:0 [Syncing] >> ") before checking echoed commands or output
+    while (REPL_PROMPT_PREFIX_RE.test(trimmed)) {
+      trimmed = trimmed.replace(REPL_PROMPT_PREFIX_RE, "").trim();
     }
-    if (!trimmed || barePromptRe.test(trimmed)) {
+    if (!trimmed || REPL_BARE_PROMPT_RE.test(trimmed)) {
       continue;
     }
     if (!strippedEcho && exactCmdRe.test(trimmed)) {
@@ -1169,6 +1195,7 @@ async function runPepperSyncSession(
   timeoutMs,
   {
     inactivityTimeoutMs = SYNC_INACTIVITY_TIMEOUT_MS,
+    pollResponseTimeoutMs = SYNC_POLL_RESPONSE_TIMEOUT_MS,
     pollCooldownMs = SYNC_POLL_COOLDOWN_MS,
     saveSettleMs = 1_500,
     usePty = Boolean(PTY_SCRIPT_BIN),
@@ -1195,18 +1222,29 @@ async function runPepperSyncSession(
     let finished = false;
     let scanCompleted = false;
     let awaitingPollResponse = false;
+    let pollSequence = 0;
+    let activePollSequence = 0;
     let consecutiveEmptyPolls = 0;
     let lastActivityAt = startedAt;
     let lastSyncStatus = null;
     let pollCooldownTimer = null;
+    let pollResponseTimer = null;
     let saveSettleTimer = null;
     let inactivityTimer = null;
+
+    const clearPollResponseTimer = () => {
+      if (pollResponseTimer) {
+        clearTimeout(pollResponseTimer);
+        pollResponseTimer = null;
+      }
+    };
 
     const cleanupTimers = () => {
       if (pollCooldownTimer) {
         clearTimeout(pollCooldownTimer);
         pollCooldownTimer = null;
       }
+      clearPollResponseTimer();
       if (saveSettleTimer) {
         clearTimeout(saveSettleTimer);
         saveSettleTimer = null;
@@ -1226,6 +1264,8 @@ async function runPepperSyncSession(
     const failSession = (state, errMessage) => {
       if (finished) return;
       finished = true;
+      awaitingPollResponse = false;
+      activePollSequence = 0;
       cache.processState = state;
       cleanupTimers();
       cleanupListeners();
@@ -1279,7 +1319,9 @@ async function runPepperSyncSession(
         clearTimeout(pollCooldownTimer);
         pollCooldownTimer = null;
       }
+      clearPollResponseTimer();
       awaitingPollResponse = false;
+      activePollSequence = 0;
       scanCompleted = true;
       parseOffset = cleanStdout.length;
       cache.processState = "saving";
@@ -1290,10 +1332,24 @@ async function runPepperSyncSession(
     const sendNextPoll = () => {
       pollCooldownTimer = null;
       if (finished || cache.processState !== "polling_sync" || awaitingPollResponse) return;
+      clearPollResponseTimer();
+      pollSequence += 1;
+      const expectedSeq = pollSequence;
+      activePollSequence = expectedSeq;
       awaitingPollResponse = true;
       if (!writeLine("sync poll")) {
+        awaitingPollResponse = false;
+        activePollSequence = 0;
         failSession("failed", "Cannot write sync poll: zingo-cli stdin is not writable.");
+        return;
       }
+      pollResponseTimer = setTimeout(() => {
+        if (finished || !awaitingPollResponse || activePollSequence !== expectedSeq) return;
+        failSession(
+          "timed_out",
+          `zingo-cli sync poll timed out after ${pollResponseTimeoutMs}ms with no valid response (poll=${expectedSeq})`
+        );
+      }, pollResponseTimeoutMs);
     };
 
     const inspectNewOutput = () => {
@@ -1359,9 +1415,13 @@ async function runPepperSyncSession(
           parseOffset = cleanStdout.length;
         }
 
+        let handledJsonPoll = false;
         for (const val of values) {
           if (!isSyncPollStatus(val)) continue;
+          handledJsonPoll = true;
+          clearPollResponseTimer();
           awaitingPollResponse = false;
+          activePollSequence = 0;
           cache.lastCommandCompleted = "sync poll";
           lastSyncStatus = val;
 
@@ -1404,6 +1464,26 @@ async function runPepperSyncSession(
             return;
           }
 
+          if (!pollCooldownTimer) {
+            pollCooldownTimer = setTimeout(sendNextPoll, pollCooldownMs);
+          }
+        }
+
+        if (
+          !handledJsonPoll &&
+          awaitingPollResponse &&
+          isPlainTextSyncIncomplete(nonEchoTail, tail)
+        ) {
+          clearPollResponseTimer();
+          awaitingPollResponse = false;
+          activePollSequence = 0;
+          consecutiveEmptyPolls = 0;
+          parseOffset = cleanStdout.length;
+          cache.lastCommandCompleted = "sync poll";
+          cache.syncProgress = {
+            ...(cache.syncProgress || {}),
+            inProgress: true,
+          };
           if (!pollCooldownTimer) {
             pollCooldownTimer = setTimeout(sendNextPoll, pollCooldownMs);
           }
@@ -2954,6 +3034,7 @@ export {
   readWalletStateIntoCache,
   formatNetworkHealth,
   isPepperSyncComplete,
+  isPlainTextSyncIncomplete,
   stripLeadingCommandEcho,
   extractCompletedJsonValues,
   extractCompletedJsonSpans,
