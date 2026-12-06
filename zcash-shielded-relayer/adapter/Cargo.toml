@@ -1,0 +1,26 @@
+[package]
+name = "trustpay-zingo-adapter"
+description = "Structured JSON adapter over pinned zingolib for TrustPay Zcash escrow"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+zingolib = { workspace = true, features = ["perspective"] }
+pepper-sync = { workspace = true }
+zl-netutils = { workspace = true }
+zcash_address = { workspace = true }
+zcash_client_backend = { workspace = true }
+zcash_keys = { workspace = true }
+zcash_note_encryption = { workspace = true }
+zcash_primitives = { workspace = true }
+zcash_protocol = { workspace = true }
+zcash_transparent = { workspace = true }
+orchard = { workspace = true }
+sapling-crypto = { workspace = true }
+clap = { workspace = true, features = ["derive"] }
+hex = { workspace = true }
+http = { workspace = true }
+json = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "io-util", "io-std", "signal"] }
+zip32 = { workspace = true }

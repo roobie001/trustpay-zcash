@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { timingSafeEqual } from "node:crypto";
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,6 +9,20 @@ import express from "express";
 const PORT = Number(process.env.PORT || 7860);
 const ZINGO_BIN = process.env.ZINGO_BIN || "zingo-cli";
 const RELAYER_TOKEN = (process.env.ZCASH_SHIELDED_RELAYER_TOKEN || "").trim();
+
+function resolveAdapterBin(env = process.env) {
+  const configured = env.ZINGO_ADAPTER_BIN?.trim();
+  if (configured) {
+    return fs.existsSync(configured) ? configured : null;
+  }
+  const defaultPath = "/usr/local/bin/trustpay-zingo-adapter";
+  return fs.existsSync(defaultPath) ? defaultPath : null;
+}
+
+const DEFAULT_OBSERVER_CONFIRMATIONS = Math.max(
+  0,
+  Number(process.env.ZCASH_MIN_DEPOSIT_CONFIRMATIONS ?? (process.env.ZCASH_ALLOW_UNCONFIRMED_UTXOS === "true" ? 0 : 1))
+);
 
 function isDirWritable(dirPath) {
   const probeFile = path.join(dirPath, `.write-test-${process.pid}-${Date.now()}`);
@@ -156,6 +170,10 @@ const SYNC_POLL_RESPONSE_TIMEOUT_MS = Number(
   process.env.ZINGO_SYNC_POLL_RESPONSE_TIMEOUT_MS ||
   15_000
 );
+const SAVE_COMMAND_TIMEOUT_MS = Number(
+  process.env.ZINGO_SAVE_TIMEOUT_MS ||
+  Math.max(45_000, SYNC_POLL_RESPONSE_TIMEOUT_MS)
+);
 const SYNC_PROGRESS_STALL_TIMEOUT_MS = Number(
   process.env.ZINGO_SYNC_PROGRESS_STALL_TIMEOUT_MS || 120_000
 );
@@ -234,6 +252,7 @@ function createEmptyCache(network) {
       saplingAddress: null,
       transparentAddress: null,
     },
+    derivedAddresses: [],
     balances: {
       spendableShieldedZatoshis: 0,
       totalShieldedZatoshis: 0,
@@ -242,6 +261,18 @@ function createEmptyCache(network) {
       raw: {},
     },
     transactions: [],
+    incomingNotes: [],
+    outgoingTransfers: [],
+    observerCheckpoint: {
+      checkpointEpoch: randomUUID(),
+      lastScannedHeight: null,
+      lastEventSeq: 0,
+      reorgCount: 0,
+      knownNotes: {},
+      events: [],
+      updatedAt: null,
+    },
+    payoutLedger: {},
   };
 }
 
@@ -250,11 +281,49 @@ const walletCache = {
   mainnet: createEmptyCache("mainnet"),
 };
 
+const activeQueueDepth = {
+  testnet: 0,
+  mainnet: 0,
+};
+
 function enqueueNetworkTask(network, fn) {
   const previous = networkQueues[network] || Promise.resolve();
-  const next = previous.then(fn, fn);
-  networkQueues[network] = next.catch(() => { });
-  return next;
+  activeQueueDepth[network] = (activeQueueDepth[network] || 0) + 1;
+  const runTask = previous.then(fn, fn).finally(() => {
+    activeQueueDepth[network] = Math.max(0, (activeQueueDepth[network] || 1) - 1);
+  });
+  networkQueues[network] = runTask.catch(() => { });
+  return runTask;
+}
+
+class RelayerBusyError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "RelayerBusyError";
+    this.retryAfterSeconds = 5;
+  }
+}
+
+async function enqueueNetworkTaskWithTimeout(network, timeoutMs, fn) {
+  const previous = networkQueues[network] || Promise.resolve();
+  if (activeQueueDepth[network] > 0 && timeoutMs > 0) {
+    let timedOut = false;
+    const lockResult = await Promise.race([
+      previous.then(() => "ready", () => "ready"),
+      new Promise((resolve) =>
+        setTimeout(() => {
+          timedOut = true;
+          resolve("timeout");
+        }, timeoutMs)
+      ),
+    ]);
+    if (lockResult === "timeout" && timedOut) {
+      throw new RelayerBusyError(
+        `Relayer ${network} wallet queue is busy syncing; retry shortly.`
+      );
+    }
+  }
+  return enqueueNetworkTask(network, fn);
 }
 
 const TESTNET_SAFE_BIRTHDAY_FLOOR = Number(
@@ -561,6 +630,7 @@ function spawnZingoChild(args, { env = process.env, usePty = Boolean(PTY_SCRIPT_
       env: spawnEnv,
       detached: posixDetached,
     });
+    child.stdin?.on("error", () => { });
     return { child, usingPty: true, detached: posixDetached };
   }
 
@@ -571,6 +641,7 @@ function spawnZingoChild(args, { env = process.env, usePty = Boolean(PTY_SCRIPT_
     detached: posixDetached,
     shell: useShell,
   });
+  child.stdin?.on("error", () => { });
   return { child, usingPty: false, detached: posixDetached };
 }
 
@@ -1256,13 +1327,13 @@ function evaluateSyncStatus(status) {
 
   const hasModernSyncProgressFields = Boolean(
     valid &&
-      ("sync_start_height" in status ||
-        "total_outputs" in status ||
-        "total_outputs_scanned" in status ||
-        "percentage_total_outputs_scanned" in status ||
-        "total_blocks" in status ||
-        "session_blocks_scanned" in status ||
-        sawPriorityField)
+    ("sync_start_height" in status ||
+      "total_outputs" in status ||
+      "total_outputs_scanned" in status ||
+      "percentage_total_outputs_scanned" in status ||
+      "total_blocks" in status ||
+      "session_blocks_scanned" in status ||
+      sawPriorityField)
   );
   const isLegacySyncIdFormat = Boolean(
     valid && "sync_id" in status && !hasModernSyncProgressFields
@@ -1818,7 +1889,7 @@ async function runPepperSyncSession(
       saveTaskRestartAttempted = false;
       savePhaseStep = "shutdown";
       cache.processState = "saving";
-      sendSerializedCommand("save shutdown", pollResponseTimeoutMs, "save shutdown");
+      sendSerializedCommand("save shutdown", SAVE_COMMAND_TIMEOUT_MS, "save shutdown");
     };
 
     const sendStopConfirmPoll = () => {
@@ -1900,20 +1971,21 @@ async function runPepperSyncSession(
         preSyncFingerprint !== null &&
         evalRes.fingerprint !== preSyncFingerprint &&
         evalRes.valid &&
-        (evalRes.isLegacySyncIdFormat || (evalRes.syncStartHeight ?? 0) > 0);
+        (evalRes.syncStartHeight ?? 0) > 0;
 
-      if (hasActiveWorkSignal || divergedFromPreSync || (evalRes.isLegacySyncIdFormat && completeNow)) {
+      if (hasActiveWorkSignal || divergedFromPreSync) {
         sessionReady = true;
       }
 
       consecutiveCompletePolls = completeNow ? consecutiveCompletePolls + 1 : 0;
 
-      // Only credit progress when status actually diverges from preSync / previous poll
+      // Only credit progress when status actually advanced (or first valid snapshot covering tip)
       if (
         lastProgressFingerprint === null
           ? preSyncFingerprint === null ||
-            evalRes.fingerprint !== preSyncFingerprint ||
-            hasActiveWorkSignal
+          evalRes.fingerprint !== preSyncFingerprint ||
+          hasActiveWorkSignal ||
+          completeNow
           : evalRes.fingerprint !== lastProgressFingerprint
       ) {
         recordProgressIfAdvanced(evalRes);
@@ -1958,9 +2030,9 @@ async function runPepperSyncSession(
         completeNow &&
         (sessionReady
           ? val.in_progress === false ||
-            evalRes.rangeCount === 0 ||
-            consecutiveCompletePolls >= 2 ||
-            (evalRes.sessionBlocksScanned ?? 0) > 0
+          evalRes.rangeCount === 0 ||
+          consecutiveCompletePolls >= 2 ||
+          (evalRes.sessionBlocksScanned ?? 0) > 0
           : caughtUpAtTipConfirmed);
 
       if (readyForCompletion) {
@@ -2155,7 +2227,7 @@ async function runPepperSyncSession(
             parseOffset = cleanStdout.length;
             stderrParseOffset = cleanStderr.length;
             savePhaseStep = "shutdown";
-            sendSerializedCommand("save shutdown", pollResponseTimeoutMs, "save shutdown");
+            sendSerializedCommand("save shutdown", SAVE_COMMAND_TIMEOUT_MS, "save shutdown");
           }
           return;
         }
@@ -2169,7 +2241,7 @@ async function runPepperSyncSession(
             // Documented zingolib 423a99a7 path: start save_task then shutdown so dirty wallet state flushes cleanly
             saveTaskRestartAttempted = true;
             savePhaseStep = "restart_run";
-            sendSerializedCommand("save run", pollResponseTimeoutMs, "save run");
+            sendSerializedCommand("save run", SAVE_COMMAND_TIMEOUT_MS, "save run");
           } else {
             failSession(
               "failed",
@@ -2575,17 +2647,23 @@ function normalizeSingleEntry(entry, currentBlockHeight) {
 
   const valueZats = outgoingOnly
     ? 0
-    : Math.max(incomingNoteValue, Number.isFinite(numericDirect) && numericDirect > 0 ? numericDirect : 0);
+    : Math.max(incomingNoteValue, Number.isFinite(numericDirect) && numericDirect > 0 ? Math.round(numericDirect) : 0);
 
   const blockHeight =
     Number(entry.blockheight ?? entry.block_height ?? entry.mined_height ?? entry.height ?? 0) || null;
   let confirmations = Number(entry.confirmations);
+  const isUnconfirmedStatus =
+    txStatus === "pending" ||
+    txStatus === "mempool" ||
+    txStatus === "transmitted" ||
+    txStatus === "calculated" ||
+    txStatus === "failed";
   if (!Number.isFinite(confirmations)) {
-    if (txStatus === "pending" || txStatus === "calculated" || entry.unconfirmed === true) {
+    if (isUnconfirmedStatus || entry.unconfirmed === true || entry.confirmed === false) {
       confirmations = 0;
     } else if (currentBlockHeight && blockHeight) {
       confirmations = Math.max(0, currentBlockHeight - blockHeight + 1);
-    } else if (txStatus === "confirmed") {
+    } else if (txStatus === "confirmed" || entry.confirmed === true) {
       confirmations = 1;
     } else {
       confirmations = 0;
@@ -2595,12 +2673,26 @@ function normalizeSingleEntry(entry, currentBlockHeight) {
   return {
     txid: rawTxid,
     kind: outgoingOnly ? rawKind || "sent" : rawKind || "received",
-    status: txStatus || (confirmations > 0 ? "confirmed" : "pending"),
+    status: txStatus || (confirmations > 0 ? "confirmed" : "mempool"),
     outgoing: outgoingOnly,
     value: valueZats,
     confirmations,
     blockHeight,
     datetime: Number(entry.datetime ?? 0) || 0,
+    recipientAddress: entry.recipient_address ?? entry.recipientAddress ?? null,
+    addressIndex:
+      typeof entry.address_index === "number"
+        ? entry.address_index
+        : typeof entry.addressIndex === "number"
+          ? entry.addressIndex
+          : null,
+    outputIndex:
+      typeof entry.output_index === "number"
+        ? entry.output_index
+        : typeof entry.outputIndex === "number"
+          ? entry.outputIndex
+          : null,
+    scope: entry.scope ?? null,
     memos: [...new Set(memos)],
   };
 }
@@ -2623,6 +2715,16 @@ function mergeNormalizedTransactions(allRaw, currentBlockHeight) {
     existing.confirmations = Math.max(existing.confirmations, norm.confirmations);
     existing.blockHeight = existing.blockHeight || norm.blockHeight;
     existing.datetime = Math.max(existing.datetime, norm.datetime);
+    existing.recipientAddress = existing.recipientAddress || norm.recipientAddress || null;
+    existing.addressIndex =
+      existing.addressIndex !== null && existing.addressIndex !== undefined
+        ? existing.addressIndex
+        : norm.addressIndex ?? null;
+    existing.outputIndex =
+      existing.outputIndex !== null && existing.outputIndex !== undefined
+        ? existing.outputIndex
+        : norm.outputIndex ?? null;
+    existing.scope = existing.scope || norm.scope || null;
     existing.memos = [...new Set([...existing.memos, ...norm.memos])];
   }
   return [...byTxid.values()].sort(
@@ -2666,18 +2768,24 @@ function parseBlockHeight(parsed, rawStdout) {
 }
 
 function isBalancePayload(val) {
-  return Boolean(
-    val &&
-    typeof val === "object" &&
-    !Array.isArray(val) &&
-    ("confirmed_orchard_balance" in val ||
-      "unconfirmed_orchard_balance" in val ||
-      "spendable_orchard_balance" in val ||
-      "total_orchard_balance" in val ||
-      "confirmed_sapling_balance" in val ||
-      "total_sapling_balance" in val ||
-      "confirmed_transparent_balance" in val)
-  );
+  if (!val || typeof val !== "object" || Array.isArray(val)) return false;
+  const balanceKeys = [
+    "confirmed_orchard_balance",
+    "unconfirmed_orchard_balance",
+    "spendable_orchard_balance",
+    "total_orchard_balance",
+    "confirmed_sapling_balance",
+    "unconfirmed_sapling_balance",
+    "total_sapling_balance",
+    "confirmed_transparent_balance",
+    "unconfirmed_transparent_balance",
+    "total_transparent_balance",
+  ];
+  let matched = 0;
+  for (const k of balanceKeys) {
+    if (k in val) matched += 1;
+  }
+  return matched >= 2;
 }
 
 function isValueTransfersPayload(val) {
@@ -2733,6 +2841,353 @@ function parseStandaloneHeightFromText(text) {
   return null;
 }
 
+function parsePlainTextZatoshisToken(rawToken) {
+  const token = String(rawToken || "").trim();
+  if (/^no view capability$/i.test(token)) {
+    return { value: 0, noViewCapability: true };
+  }
+  if (!/^(?:\d+|\d{1,3}(?:_\d{3})+)$/.test(token)) {
+    return null;
+  }
+  const normalized = Number(token.replace(/_/g, ""));
+  if (!Number.isSafeInteger(normalized) || normalized < 0) {
+    return null;
+  }
+  return { value: normalized, noViewCapability: false };
+}
+
+const REQUIRED_BALANCE_DISPLAY_KEYS = new Set([
+  "confirmed_orchard_balance",
+  "unconfirmed_orchard_balance",
+  "total_orchard_balance",
+  "confirmed_sapling_balance",
+  "unconfirmed_sapling_balance",
+  "total_sapling_balance",
+  "confirmed_transparent_balance",
+  "unconfirmed_transparent_balance",
+  "total_transparent_balance",
+]);
+
+const ALLOWED_BALANCE_DISPLAY_KEYS = new Set([
+  ...REQUIRED_BALANCE_DISPLAY_KEYS,
+  "confirmed_ironwood_balance",
+  "unconfirmed_ironwood_balance",
+  "total_ironwood_balance",
+]);
+
+/**
+ * Parses upstream `AccountBalance::fmt` plain text emitted by `zingolib` (`balance` command):
+ * ```text
+ * [
+ *     confirmed_ironwood_balance: 0
+ *     ...
+ * ]
+ * ```
+ * Returns `{ balanceObj, start, end }` or `null` if no strictly valid block exists.
+ */
+function parsePlainTextBalance(rawText) {
+  const clean = stripAnsiAndControl(rawText || "");
+  const lines = clean.split(/\r?\n/);
+
+  let offset = 0;
+  let blockStart = -1;
+  let inBlock = false;
+  let fields = null;
+  let noViewKeys = null;
+  let invalidBlock = false;
+
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const line = lines[idx];
+    const lineEnd = offset + line.length;
+    const trimmed = line.trim();
+
+    if (!inBlock) {
+      if (trimmed === "[") {
+        inBlock = true;
+        blockStart = offset;
+        fields = {};
+        noViewKeys = new Set();
+        invalidBlock = false;
+      }
+    } else if (trimmed === "]") {
+      if (!invalidBlock && fields) {
+        const hasAllRequired = [...REQUIRED_BALANCE_DISPLAY_KEYS].every((k) =>
+          Object.prototype.hasOwnProperty.call(fields, k)
+        );
+        if (hasAllRequired) {
+          const lacksOrchardView = noViewKeys.has("confirmed_orchard_balance") || noViewKeys.has("total_orchard_balance");
+          const lacksSaplingView = noViewKeys.has("confirmed_sapling_balance") || noViewKeys.has("total_sapling_balance");
+          return {
+            balanceObj: fields,
+            start: blockStart,
+            end: lineEnd,
+            lacksShieldedView: lacksOrchardView && lacksSaplingView,
+            noViewKeys: [...noViewKeys],
+          };
+        }
+      }
+      inBlock = false;
+      fields = null;
+      noViewKeys = null;
+      blockStart = -1;
+      invalidBlock = false;
+    } else if (trimmed !== "") {
+      const colonIdx = trimmed.indexOf(":");
+      if (colonIdx <= 0) {
+        invalidBlock = true;
+      } else {
+        const key = trimmed.slice(0, colonIdx).trim();
+        const rawVal = trimmed.slice(colonIdx + 1).trim();
+        if (
+          !ALLOWED_BALANCE_DISPLAY_KEYS.has(key) ||
+          Object.prototype.hasOwnProperty.call(fields, key)
+        ) {
+          invalidBlock = true;
+        } else {
+          const parsedTok = parsePlainTextZatoshisToken(rawVal);
+          if (parsedTok === null) {
+            invalidBlock = true;
+          } else {
+            fields[key] = parsedTok.value;
+            if (parsedTok.noViewCapability) {
+              noViewKeys.add(key);
+            }
+          }
+        }
+      }
+    }
+
+    offset = lineEnd + (clean[lineEnd] === "\r" ? 2 : 1);
+  }
+
+  return null;
+}
+
+function extractBalanceFromOutput(rawText, jsonSpans = null) {
+  const spans = Array.isArray(jsonSpans) ? jsonSpans : extractCompletedJsonSpans(rawText).spans;
+  const jsonIdx = spans.findIndex((s) => isBalancePayload(s.value));
+  const plain = parsePlainTextBalance(rawText);
+
+  const jsonSpan = jsonIdx >= 0 ? spans[jsonIdx] : null;
+  // Choose whichever valid balance appears earliest in output so a memo JSON cannot shadow an earlier plain-text balance
+  if (plain && (!jsonSpan || plain.start <= jsonSpan.start)) {
+    return {
+      balanceJson: plain.balanceObj,
+      start: plain.start,
+      end: plain.end,
+      jsonIndex: -1,
+      format: "text",
+      lacksShieldedView: plain.lacksShieldedView,
+      noViewKeys: plain.noViewKeys,
+    };
+  }
+  if (jsonSpan) {
+    const lackOrchard = jsonSpan.value.confirmed_orchard_balance === null && jsonSpan.value.total_orchard_balance === null;
+    const lackSapling = jsonSpan.value.confirmed_sapling_balance === null && jsonSpan.value.total_sapling_balance === null;
+    return {
+      balanceJson: jsonSpan.value,
+      start: jsonSpan.start,
+      end: jsonSpan.end,
+      jsonIndex: jsonIdx,
+      format: "json",
+      lacksShieldedView: lackOrchard && lackSapling,
+      noViewKeys: [],
+    };
+  }
+  return null;
+}
+
+function isNotesPayload(val) {
+  return Boolean(
+    val &&
+    typeof val === "object" &&
+    !Array.isArray(val) &&
+    ("orchard_notes" in val ||
+      "sapling_notes" in val ||
+      "ironwood_notes" in val ||
+      "unspent_orchard_notes" in val)
+  );
+}
+
+const VALUE_TRANSFER_DISPLAY_KEYS = new Set([
+  "txid",
+  "datetime",
+  "status",
+  "blockheight",
+  "transaction fee",
+  "zec price",
+  "kind",
+  "value",
+  "recipient_address",
+  "pools_sent_from",
+  "pools_received",
+  "memos",
+  "op_return_data",
+]);
+
+function parseSinglePlainTextValueTransferBlock(lines) {
+  const fields = {};
+  const memos = [];
+  let currentKey = null;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i];
+    const line = rawLine.replace(/\r$/, "");
+    if (!line.trim()) continue;
+
+    if (currentKey === "memos" && /^\tmemo \d+:\s*/.test(line)) {
+      const memoText = line.replace(/^\tmemo \d+:\s*/, "").trim();
+      memos.push(memoText);
+      continue;
+    }
+
+    const fieldMatch = /^    ([a-z_ ]+):(.*)$/.exec(line);
+    if (fieldMatch && VALUE_TRANSFER_DISPLAY_KEYS.has(fieldMatch[1].trim())) {
+      const key = fieldMatch[1].trim();
+      const val = fieldMatch[2].trim();
+      // Only let op_return_data end memos (or if inside memos with repeated field, keep as memo continuation)
+      if (currentKey === "memos" && key !== "op_return_data") {
+        if (memos.length > 0) {
+          memos[memos.length - 1] = memos[memos.length - 1]
+            ? `${memos[memos.length - 1]}\n${line.trimEnd()}`
+            : line.trimEnd();
+          continue;
+        }
+        return null;
+      }
+      if (currentKey === "memos" && key === "op_return_data" && i !== lines.length - 1) {
+        // Real op_return_data is the final line inside blockLines before `}`
+        if (memos.length > 0) {
+          memos[memos.length - 1] = memos[memos.length - 1]
+            ? `${memos[memos.length - 1]}\n${line.trimEnd()}`
+            : line.trimEnd();
+          continue;
+        }
+        return null;
+      }
+      if (Object.prototype.hasOwnProperty.call(fields, key)) {
+        return null;
+      }
+      fields[key] = val;
+      currentKey = key;
+      if (key === "memos" && val) {
+        memos.push(val);
+      }
+      continue;
+    }
+
+    if (currentKey === "memos" && memos.length > 0) {
+      const contText = line.replace(/^\t/, "").trimEnd();
+      if (contText) {
+        memos[memos.length - 1] = memos[memos.length - 1]
+          ? `${memos[memos.length - 1]}\n${contText}`
+          : contText;
+        continue;
+      }
+    }
+
+    return null;
+  }
+
+  const txid = String(fields.txid || "").trim().toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(txid)) return null;
+
+  const status = String(fields.status || "").trim();
+  if (!status) return null;
+
+  const kind = String(fields.kind || "").trim();
+  if (!kind) return null;
+
+  if (!/^\d+$/.test(String(fields.blockheight ?? ""))) return null;
+  const blockheight = Number(fields.blockheight);
+  if (!Number.isSafeInteger(blockheight) || blockheight < 0) return null;
+
+  if (!/^\d+$/.test(String(fields.value ?? ""))) return null;
+  const value = Number(fields.value);
+  if (!Number.isSafeInteger(value) || value < 0) return null;
+
+  if (!Object.prototype.hasOwnProperty.call(fields, "op_return_data")) return null;
+
+  let datetime = 0;
+  const rawDt = String(fields.datetime || "").trim();
+  if (rawDt && !/^not available$/i.test(rawDt)) {
+    const parsedMs = Date.parse(rawDt);
+    if (Number.isFinite(parsedMs)) {
+      datetime = Math.max(0, Math.floor(parsedMs / 1000));
+    }
+  }
+
+  return {
+    txid,
+    datetime,
+    status,
+    blockheight,
+    kind,
+    value,
+    recipient_address:
+      fields.recipient_address && !/^not available$/i.test(fields.recipient_address)
+        ? fields.recipient_address
+        : null,
+    memos: memos.map((m) => m.trim()).filter(Boolean),
+  };
+}
+
+/**
+ * Strictly parses upstream `ValueTransfers::Display` text between `balance` and `notes`.
+ * Rejects unclosed blocks, unrecognized non-empty text, or CLI error lines so an error
+ * or malformed output is NEVER silently treated as a valid empty transfer list.
+ */
+function parsePlainTextValueTransfers(regionText) {
+  const clean = stripAnsiAndControl(regionText || "");
+  if (/^\s*(?:error\s*:|(?:unrecognized|unknown)\s+(?:command|subcommand)\b|panicked\b)/im.test(clean)) {
+    return null;
+  }
+
+  const lines = clean.split(/\r?\n/);
+  const transfers = [];
+  let inBlock = false;
+  let blockLines = [];
+  let sawOpReturn = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
+    const trimmed = rawLine.trim();
+    if (!inBlock) {
+      if (!trimmed) continue;
+      if (trimmed === "{") {
+        inBlock = true;
+        blockLines = [];
+        sawOpReturn = false;
+        continue;
+      }
+      // Reject any stray/unrecognized text outside a `{ ... }` transfer block
+      return null;
+    }
+
+    const nextTrimmed = i + 1 < lines.length ? lines[i + 1].trim() : "";
+    if (rawLine === "}" && sawOpReturn && (i === lines.length - 1 || !nextTrimmed || nextTrimmed === "{")) {
+      const parsed = parseSinglePlainTextValueTransferBlock(blockLines);
+      if (!parsed) return null;
+      transfers.push(parsed);
+      inBlock = false;
+      blockLines = [];
+      sawOpReturn = false;
+      continue;
+    }
+
+    if (/^    op_return_data:/.test(rawLine)) {
+      sawOpReturn = true;
+    }
+    blockLines.push(rawLine);
+  }
+
+  if (inBlock) {
+    return null;
+  }
+
+  return transfers;
+}
+
 async function readAddressesAndBalance(network) {
   const cache = walletCache[network];
   if (!cache.addresses.unifiedAddress) {
@@ -2741,16 +3196,610 @@ async function readAddressesAndBalance(network) {
   }
 
   const balOut = await execWalletCommand(network, ["balance"], { nosync: true });
-  const balValues = extractAllJsonValues(balOut.stdout);
-  const balJson = balValues.find(isBalancePayload) || null;
-  if (balJson) {
-    const nextBalances = parseBalances(balJson);
+  const balFound = extractBalanceFromOutput(balOut.stdout);
+  if (balFound) {
+    if (balFound.lacksShieldedView) {
+      throw new Error("zingo-cli wallet lacks shielded viewing capability for Orchard and Sapling.");
+    }
+    const nextBalances = parseBalances(balFound.balanceJson);
     if (Number.isFinite(nextBalances.totalShieldedZatoshis)) {
       cache.balances = nextBalances;
       return true;
     }
   }
   return false;
+}
+
+function runStructuredAdapter(args, { timeoutMs = COMMAND_TIMEOUT_MS, network = null } = {}) {
+  const adapterBin = resolveAdapterBin();
+  if (!adapterBin) {
+    return Promise.reject(new Error("Structured adapter binary is not available."));
+  }
+  return new Promise((resolve, reject) => {
+    const cache = network ? walletCache[network] : null;
+    const useShell = process.platform === "win32" && /\.(?:cmd|bat)$/i.test(adapterBin);
+    const child = spawn(adapterBin, args, {
+      stdio: ["ignore", "pipe", "pipe"],
+      env: process.env,
+      shell: useShell,
+    });
+    let stdout = "";
+    let stderr = "";
+    let finished = false;
+
+    const timer = setTimeout(() => {
+      if (finished) return;
+      finished = true;
+      terminateChildSafely(child, false).finally(() => {
+        reject(new Error(`trustpay-zingo-adapter timed out after ${timeoutMs}ms`));
+      });
+    }, timeoutMs);
+
+    child.stdout.on("data", (chunk) => {
+      if (finished) return;
+      const text = chunk.toString("utf8");
+      if (cache) {
+        cache.stdoutBytesReceived += Buffer.byteLength(text, "utf8");
+        cache.lastStdoutMs = Date.now();
+      }
+      stdout += text;
+    });
+    child.stderr.on("data", (chunk) => {
+      if (finished) return;
+      const text = chunk.toString("utf8");
+      if (cache) cache.stderrBytesReceived += Buffer.byteLength(text, "utf8");
+      stderr += text;
+    });
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      if (!finished) {
+        finished = true;
+        reject(err);
+      }
+    });
+    child.on("close", (code, signal) => {
+      clearTimeout(timer);
+      if (finished) return;
+      finished = true;
+      const parsed = extractJsonPayload(stdout);
+      if (code !== 0 || !parsed || parsed.ok !== true) {
+        const msg = parsed?.error || formatOutputSnippet(stderr || stdout) || `exit ${code ?? signal}`;
+        return reject(new Error(`trustpay-zingo-adapter failed: ${msg}`));
+      }
+      return resolve(parsed);
+    });
+  });
+}
+
+// Persistent single-process LightClient daemon manager per network (eliminates PTY/CLI churn on constrained RAM)
+const adapterDaemonState = {
+  testnet: { child: null, buffer: "", seq: 0, pending: new Map(), supported: null, startingPromise: null },
+  mainnet: { child: null, buffer: "", seq: 0, pending: new Map(), supported: null, startingPromise: null },
+};
+
+function isAdapterDaemonEnabled() {
+  if (process.env.ZCASH_USE_ADAPTER_DAEMON === "false") return false;
+  return Boolean(resolveAdapterBin());
+}
+
+function stopAdapterDaemon(network, flushFirst = false) {
+  const st = adapterDaemonState[network];
+  if (!st || !st.child) return Promise.resolve();
+  const child = st.child;
+  const finishKill = () => {
+    st.child = null;
+    for (const [, waiter] of st.pending.entries()) {
+      clearTimeout(waiter.timer);
+      waiter.reject(new Error(`Adapter daemon for ${network} stopped.`));
+    }
+    st.pending.clear();
+  };
+  if (flushFirst && child.stdin && child.stdin.writable) {
+    return runAdapterDaemonCommandRaw(network, { cmd: "shutdown" }, 10_000)
+      .catch(() => { })
+      .finally(() => {
+        finishKill();
+        return terminateChildSafely(child, false);
+      });
+  }
+  finishKill();
+  return terminateChildSafely(child, false);
+}
+
+function runAdapterDaemonCommandRaw(network, payload, timeoutMs = COMMAND_TIMEOUT_MS) {
+  const st = adapterDaemonState[network];
+  const child = st?.child;
+  if (!child || child.exitCode !== null || !child.stdin || !child.stdin.writable) {
+    return Promise.reject(new Error(`Adapter daemon for ${network} is not running.`));
+  }
+  const reqId = ++st.seq;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      st.pending.delete(reqId);
+      reject(new Error(`trustpay-zingo-adapter daemon timed out after ${timeoutMs}ms (${payload.cmd})`));
+    }, timeoutMs);
+    st.pending.set(reqId, { resolve, reject, timer, cmd: payload.cmd });
+    try {
+      child.stdin.write(`${JSON.stringify({ id: reqId, ...payload })}\n`);
+    } catch (writeErr) {
+      clearTimeout(timer);
+      st.pending.delete(reqId);
+      reject(writeErr);
+    }
+  });
+}
+
+async function ensureAdapterDaemon(network, cfg) {
+  if (!isAdapterDaemonEnabled()) return false;
+  const st = adapterDaemonState[network];
+  if (st.supported === false) return false;
+  if (st.child && st.child.exitCode === null && st.supported === true) {
+    return true;
+  }
+  if (st.startingPromise) {
+    return st.startingPromise;
+  }
+
+  st.startingPromise = (async () => {
+    const adapterBin = resolveAdapterBin();
+    if (!adapterBin) {
+      st.supported = false;
+      return false;
+    }
+    const useShell = process.platform === "win32" && /\.(?:cmd|bat)$/i.test(adapterBin);
+    const args = ["--chain", network, "--data-dir", cfg.dataDir];
+    if (cfg.server) args.push("--server", cfg.server);
+    args.push("daemon");
+
+    const child = spawn(adapterBin, args, {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: process.env,
+      shell: useShell,
+    });
+    st.child = child;
+    st.buffer = "";
+    let stderrBuf = "";
+    const cache = walletCache[network];
+
+    child.stdout.on("data", (chunk) => {
+      const text = chunk.toString("utf8");
+      if (cache) {
+        cache.stdoutBytesReceived += Buffer.byteLength(text, "utf8");
+        cache.lastStdoutMs = Date.now();
+      }
+      st.buffer += text;
+      let nlIdx;
+      while ((nlIdx = st.buffer.indexOf("\n")) >= 0) {
+        const line = st.buffer.slice(0, nlIdx).trim();
+        st.buffer = st.buffer.slice(nlIdx + 1);
+        if (!line) continue;
+        let parsed = null;
+        try {
+          parsed = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        const reqId = parsed?.id;
+        if (typeof reqId === "number" && st.pending.has(reqId)) {
+          const waiter = st.pending.get(reqId);
+          st.pending.delete(reqId);
+          clearTimeout(waiter.timer);
+          if (parsed.ok === true) {
+            waiter.resolve(parsed);
+          } else {
+            waiter.reject(new Error(parsed.error || `daemon command '${waiter.cmd}' failed`));
+          }
+        }
+      }
+    });
+
+    child.stderr.on("data", (chunk) => {
+      const text = chunk.toString("utf8");
+      if (cache) cache.stderrBytesReceived += Buffer.byteLength(text, "utf8");
+      stderrBuf = appendBoundedBuffer(stderrBuf, text, 4096);
+    });
+
+    child.on("close", (code, signal) => {
+      if (st.child === child) st.child = null;
+      if (st.supported === null && /unknown adapter cmd|unrecognized subcommand|daemon/i.test(stderrBuf)) {
+        st.supported = false;
+      }
+      for (const [, waiter] of st.pending.entries()) {
+        clearTimeout(waiter.timer);
+        waiter.reject(
+          new Error(
+            `trustpay-zingo-adapter daemon exited (${code ?? signal}): ${formatOutputSnippet(stderrBuf) || "closed"}`
+          )
+        );
+      }
+      st.pending.clear();
+    });
+
+    try {
+      await runAdapterDaemonCommandRaw(network, { cmd: "ping" }, 12_000);
+      st.supported = true;
+      return true;
+    } catch (err) {
+      if (/unknown adapter cmd|unrecognized subcommand|unexpected argument/i.test(`${err?.message || ""} ${stderrBuf}`)) {
+        st.supported = false;
+      }
+      await terminateChildSafely(child, false).catch(() => { });
+      if (st.child === child) st.child = null;
+      return false;
+    }
+  })();
+
+  try {
+    return await st.startingPromise;
+  } finally {
+    st.startingPromise = null;
+  }
+}
+
+async function runAdapterDaemonCommand(network, cfg, payload, timeoutMs = COMMAND_TIMEOUT_MS) {
+  const ready = await ensureAdapterDaemon(network, cfg);
+  if (!ready) return null;
+  try {
+    return await runAdapterDaemonCommandRaw(network, payload, timeoutMs);
+  } catch (err) {
+    // If daemon died mid-call, reset child handle so next call restarts cleanly
+    const st = adapterDaemonState[network];
+    if (st?.child && st.child.exitCode !== null) {
+      st.child = null;
+    }
+    throw err;
+  }
+}
+
+function getWebhookConfig() {
+  const url = (
+    process.env.TRUSTPAY_WEBHOOK_URL ||
+    process.env.ZCASH_PAYMENT_WEBHOOK_URL ||
+    ""
+  ).trim();
+  const secret = (
+    process.env.TRUSTPAY_WEBHOOK_SECRET ||
+    RELAYER_TOKEN ||
+    ""
+  ).trim();
+  return { url, secret };
+}
+
+function notifyPaymentWebhook(network, cp, newEvents) {
+  if (!Array.isArray(newEvents) || newEvents.length === 0) return;
+  const { url, secret } = getWebhookConfig();
+  if (!url || !secret) return;
+
+  const payload = JSON.stringify({
+    network,
+    checkpointEpoch: cp.checkpointEpoch || null,
+    lastEventSeq: cp.lastEventSeq,
+    events: newEvents,
+  });
+  const sig = createHmac("sha256", secret).update(payload, "utf8").digest("hex");
+  fetch(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${secret}`,
+      "x-trustpay-signature": sig,
+    },
+    body: payload,
+    signal: AbortSignal.timeout(8_000),
+  }).catch((err) => {
+    console.warn(
+      `[trustpay-shielded-relayer] ${network} webhook dispatch warning:`,
+      err instanceof Error ? err.message : String(err)
+    );
+  });
+}
+
+function getObserverCheckpointPath(network) {
+  return path.join(DATA_DIR, `observer-checkpoint-${network}.json`);
+}
+
+function loadObserverCheckpoint(network) {
+  const cache = walletCache[network];
+  const filePath = getObserverCheckpointPath(network);
+  try {
+    if (!fs.existsSync(filePath)) return cache.observerCheckpoint;
+    const raw = fs.readFileSync(filePath, "utf8");
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && parsed.knownNotes && Array.isArray(parsed.events)) {
+      cache.observerCheckpoint = {
+        checkpointEpoch:
+          typeof parsed.checkpointEpoch === "string" && parsed.checkpointEpoch.trim()
+            ? parsed.checkpointEpoch.trim()
+            : randomUUID(),
+        lastScannedHeight: toFiniteNumberOrNull(parsed.lastScannedHeight),
+        lastEventSeq: Number.isFinite(Number(parsed.lastEventSeq)) ? Number(parsed.lastEventSeq) : 0,
+        reorgCount: Number.isFinite(Number(parsed.reorgCount)) ? Number(parsed.reorgCount) : 0,
+        knownNotes: parsed.knownNotes,
+        events: parsed.events.slice(-2000),
+        updatedAt: parsed.updatedAt || null,
+      };
+    }
+  } catch (err) {
+    console.warn(`[trustpay-shielded-relayer] observer checkpoint load warning (${network}):`, err?.message || err);
+  }
+  return cache.observerCheckpoint;
+}
+
+function getPayoutLedgerPath(network) {
+  return path.join(DATA_DIR, `payout-ledger-${network}.json`);
+}
+
+function loadPayoutLedger(network) {
+  const cache = walletCache[network];
+  const filePath = getPayoutLedgerPath(network);
+  try {
+    if (fs.existsSync(filePath)) {
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        cache.payoutLedger = parsed;
+      }
+    }
+  } catch (err) {
+    console.warn(`[trustpay-shielded-relayer] payout ledger load warning (${network}):`, err?.message || err);
+  }
+  return cache.payoutLedger || {};
+}
+
+function savePayoutLedger(network, ledger) {
+  const cache = walletCache[network];
+  cache.payoutLedger = ledger;
+  if (!DATA_DIR_STATE.available) return;
+  const filePath = getPayoutLedgerPath(network);
+  const tmpPath = `${filePath}.${process.pid}.tmp`;
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(tmpPath, JSON.stringify(ledger, null, 2));
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup
+    }
+    console.warn(`[trustpay-shielded-relayer] payout ledger save warning (${network}):`, err?.message || err);
+  }
+}
+
+function getPayoutLedgerEntry(network, { idempotencyKey = null, orderId = null }) {
+  const ledger = loadPayoutLedger(network);
+  if (idempotencyKey && ledger[idempotencyKey]) {
+    return ledger[idempotencyKey];
+  }
+  if (orderId) {
+    const byOrder = ledger[`order:${orderId}`];
+    if (byOrder) return byOrder;
+    for (const val of Object.values(ledger)) {
+      if (val && val.orderId === orderId) return val;
+    }
+  }
+  return null;
+}
+
+function upsertPayoutLedgerEntry(network, payoutKey, patch) {
+  const ledger = loadPayoutLedger(network);
+  const existing = ledger[payoutKey] || {};
+  const next = {
+    ...existing,
+    ...patch,
+    payoutKey,
+    updatedAt: new Date().toISOString(),
+  };
+  ledger[payoutKey] = next;
+  if (next.orderId && `order:${next.orderId}` !== payoutKey) {
+    ledger[`order:${next.orderId}`] = next;
+  }
+  savePayoutLedger(network, ledger);
+  return next;
+}
+
+function reconcileOutgoingPayoutInCache(
+  network,
+  { recipient, payoutZats, memoArg = null, attemptStartedSec = null }
+) {
+  const cache = walletCache[network];
+  const outgoing = Array.isArray(cache.outgoingTransfers) ? cache.outgoingTransfers : [];
+  for (const tx of outgoing) {
+    if (!tx || String(tx.status || "").toLowerCase() === "failed") continue;
+    const txid = String(tx.txid || "").toLowerCase();
+    if (!/^[a-f0-9]{64}$/.test(txid)) continue;
+
+    if (memoArg) {
+      const txMemos = Array.isArray(tx.memos) ? tx.memos.map(String) : [];
+      if (txMemos.some((m) => m.includes(memoArg))) {
+        return tx;
+      }
+    }
+
+    const outputs = [
+      ...(Array.isArray(tx.outgoingNotes) ? tx.outgoingNotes : []),
+      ...(Array.isArray(tx.outgoingCoins) ? tx.outgoingCoins : []),
+    ];
+    const txTime = Number(tx.datetime || 0);
+    const inAttemptWindow =
+      !attemptStartedSec || !txTime || txTime >= attemptStartedSec - 180;
+    if (
+      inAttemptWindow &&
+      outputs.some((o) => o && (o.recipient === recipient || o.recipient_address === recipient) && Number(o.value) === payoutZats)
+    ) {
+      return tx;
+    }
+  }
+
+  // Fallback for legacy CLI normalized outgoing transactions
+  for (const tx of cache.transactions || []) {
+    if (!tx || tx.outgoing !== true || String(tx.status || "").toLowerCase() === "failed") continue;
+    const txid = String(tx.txid || tx.transaction_id || "").toLowerCase();
+    if (!/^[a-f0-9]{64}$/.test(txid)) continue;
+    if (memoArg) {
+      const txMemos = Array.isArray(tx.memos) ? tx.memos.map(String) : [];
+      if (txMemos.some((m) => m.includes(memoArg))) {
+        return tx;
+      }
+    }
+    const txTime = Number(tx.datetime || 0);
+    const val = Math.abs(Math.round(Number(tx.value ?? 0)));
+    if (
+      attemptStartedSec &&
+      (!txTime || txTime >= attemptStartedSec - 180) &&
+      val === payoutZats &&
+      (!tx.recipientAddress || tx.recipientAddress === recipient)
+    ) {
+      return tx;
+    }
+  }
+  return null;
+}
+
+function saveObserverCheckpoint(network) {
+  const cache = walletCache[network];
+  if (!DATA_DIR_STATE.available) return;
+  const filePath = getObserverCheckpointPath(network);
+  const tmpPath = `${filePath}.${process.pid}.tmp`;
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(tmpPath, JSON.stringify(cache.observerCheckpoint, null, 2));
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup
+    }
+    console.warn(`[trustpay-shielded-relayer] observer checkpoint save warning (${network}):`, err?.message || err);
+  }
+}
+
+function classifyObserverEventStatus(confirmations, txStatus, minConf = DEFAULT_OBSERVER_CONFIRMATIONS) {
+  const statusLower = String(txStatus || "").toLowerCase();
+  if (statusLower === "failed") return "REORGED";
+  if (confirmations <= 0) return "PAYMENT_DETECTED";
+  if (confirmations < minConf) return "CONFIRMING";
+  return "CONFIRMED";
+}
+
+function reconcileObserverEvents(network, incomingNotes, { scannedHeight = null } = {}) {
+  const cache = walletCache[network];
+  if (!cache.observerCheckpoint.updatedAt) {
+    loadObserverCheckpoint(network);
+  }
+  const cp = cache.observerCheckpoint;
+  let mutated = DATA_DIR_STATE.available && !fs.existsSync(getObserverCheckpointPath(network));
+  if (!cp.checkpointEpoch) {
+    cp.checkpointEpoch = randomUUID();
+    mutated = true;
+  }
+  const known = cp.knownNotes || (cp.knownNotes = {});
+  const seenKeys = new Set();
+  const newEvents = [];
+  const nowIso = new Date().toISOString();
+
+  const pushEvent = (eventType, record) => {
+    cp.lastEventSeq += 1;
+    if (eventType === "REORGED") {
+      cp.reorgCount = Number(cp.reorgCount || 0) + 1;
+    }
+    const evObj = {
+      eventSeq: cp.lastEventSeq,
+      eventType,
+      network,
+      txid: record.txid,
+      outputIndex: record.outputIndex ?? 0,
+      pool: record.pool || "orchard",
+      recipientAddress: record.recipientAddress ?? null,
+      addressIndex: record.addressIndex ?? null,
+      scope: record.scope ?? null,
+      amountZatoshis: record.valueZatoshis,
+      blockHeight: record.blockHeight ?? null,
+      confirmations: record.confirmations ?? 0,
+      status: record.status,
+      detectedAt: nowIso,
+    };
+    cp.events.push(evObj);
+    newEvents.push(evObj);
+    if (cp.events.length > 2000) {
+      cp.events = cp.events.slice(-2000);
+    }
+    mutated = true;
+  };
+
+  for (const n of incomingNotes || []) {
+    if (!n || !/^[a-f0-9]{64}$/.test(String(n.txid || ""))) continue;
+    const key = `${n.txid}:${n.outputIndex ?? 0}`;
+    seenKeys.add(key);
+
+    const statusLower = String(n.status || "").toLowerCase();
+    const conf = Number.isFinite(Number(n.confirmations)) ? Math.max(0, Math.floor(Number(n.confirmations))) : 0;
+    const eventType = classifyObserverEventStatus(conf, statusLower);
+    const prev = known[key];
+
+    if (!prev) {
+      const record = {
+        txid: n.txid,
+        outputIndex: n.outputIndex ?? 0,
+        pool: n.pool || "orchard",
+        recipientAddress: n.recipientAddress ?? null,
+        addressIndex: n.addressIndex ?? null,
+        scope: n.scope ?? null,
+        valueZatoshis: Math.max(0, Math.round(Number(n.valueZatoshis ?? n.value ?? 0))),
+        blockHeight: n.blockHeight ?? null,
+        confirmations: conf,
+        status: eventType,
+        firstSeenAt: nowIso,
+        lastUpdatedAt: nowIso,
+      };
+      known[key] = record;
+      if (eventType !== "REORGED") {
+        pushEvent(eventType, record);
+      }
+    } else {
+      const blockChanged =
+        prev.blockHeight !== null &&
+        n.blockHeight !== null &&
+        prev.blockHeight > 0 &&
+        n.blockHeight > 0 &&
+        prev.blockHeight !== n.blockHeight;
+      const reorgedNow = eventType === "REORGED" && prev.status !== "REORGED";
+      const upgraded = prev.status !== eventType || blockChanged;
+      prev.confirmations = conf;
+      prev.blockHeight = n.blockHeight ?? prev.blockHeight;
+      prev.status = reorgedNow ? "REORGED" : eventType;
+      prev.recipientAddress = prev.recipientAddress ?? n.recipientAddress ?? null;
+      prev.addressIndex = prev.addressIndex ?? n.addressIndex ?? null;
+      prev.lastUpdatedAt = nowIso;
+      if (reorgedNow || blockChanged) {
+        pushEvent("REORGED", prev);
+      } else if (upgraded) {
+        pushEvent(eventType, prev);
+      }
+    }
+  }
+
+  // Detect mined/pending incoming notes that disappeared after a reorg when we have a complete scan snapshot
+  if (Array.isArray(incomingNotes) && scannedHeight !== null && scannedHeight > 0) {
+    for (const [key, prev] of Object.entries(known)) {
+      if (!seenKeys.has(key) && prev.status !== "REORGED") {
+        prev.status = "REORGED";
+        prev.confirmations = 0;
+        prev.lastUpdatedAt = nowIso;
+        pushEvent("REORGED", prev);
+      }
+    }
+  }
+
+  if (scannedHeight !== null && (cp.lastScannedHeight === null || scannedHeight !== cp.lastScannedHeight)) {
+    cp.lastScannedHeight = scannedHeight;
+    mutated = true;
+  }
+  if (mutated) {
+    cp.updatedAt = nowIso;
+    saveObserverCheckpoint(network);
+    notifyPaymentWebhook(network, cp, newEvents);
+  }
 }
 
 async function readPreSyncStatusIntoCache(network) {
@@ -2827,19 +3876,182 @@ function computeSyncTimeoutMs(network, { recreated = false, walletExistedBeforeS
   return INCREMENTAL_SYNC_TIMEOUT_MS;
 }
 
+async function applyAdapterWalletStateToCache(network, cfg, adapterData, sourceLabel = "adapter wallet-state") {
+  const cache = walletCache[network];
+  const bal = adapterData.balance || {};
+  const lackOrchard = bal.confirmed_orchard_balance === null && bal.total_orchard_balance === null;
+  const lackSapling = bal.confirmed_sapling_balance === null && bal.total_sapling_balance === null;
+  if (lackOrchard && lackSapling) {
+    throw new Error("zingo-cli wallet lacks shielded viewing capability for Orchard and Sapling.");
+  }
+  const nextBalances = parseBalances(bal);
+  if (!Number.isFinite(nextBalances.totalShieldedZatoshis)) {
+    throw new Error("trustpay-zingo-adapter wallet read failed: invalid numeric balance values.");
+  }
+
+  const unifiedAddrs = Array.isArray(adapterData.unifiedAddresses) ? adapterData.unifiedAddresses : [];
+  if (unifiedAddrs.length > 0) {
+    cache.derivedAddresses = unifiedAddrs;
+    if (!cache.addresses.unifiedAddress) {
+      cache.addresses = {
+        unifiedAddress: unifiedAddrs[0].encodedAddress || null,
+        saplingAddress: cache.addresses.saplingAddress || null,
+        transparentAddress: cache.addresses.transparentAddress || null,
+      };
+    }
+  } else if (!cache.addresses.unifiedAddress) {
+    const addrOut = await execWalletCommand(network, ["addresses"], { nosync: true });
+    cache.addresses = parseAddresses(extractJsonPayload(addrOut.stdout), addrOut.stdout, network);
+  }
+
+  const syncStatusJson = adapterData.syncStatus && isSyncPollStatus(adapterData.syncStatus)
+    ? adapterData.syncStatus
+    : null;
+  const scannedHeight = toFiniteNumberOrNull(adapterData.lastKnownChainHeight);
+  const txList = Array.isArray(adapterData.transactions) ? adapterData.transactions : [];
+  const incomingNotes = [];
+  const outgoingTransfers = [];
+  const normalizedTxs = [];
+
+  for (const tx of txList) {
+    const txid = String(tx.txid || "").toLowerCase();
+    if (!/^[a-f0-9]{64}$/.test(txid)) continue;
+    const statusStr = String(tx.status || "").toLowerCase();
+    const blockHeight = toFiniteNumberOrNull(tx.blockHeight) || null;
+    const confirmations =
+      statusStr === "confirmed" && tx.confirmed !== false
+        ? Math.max(1, Number(tx.confirmations ?? 1))
+        : 0;
+    const notes = Array.isArray(tx.incomingNotes) ? tx.incomingNotes : [];
+    const externalNotes = notes.filter((n) => String(n.scope || "external").toLowerCase() !== "internal");
+    const outNotes = Array.isArray(tx.outgoingNotes) ? tx.outgoingNotes : [];
+    const outCoins = Array.isArray(tx.outgoingCoins) ? tx.outgoingCoins : [];
+
+    for (const n of externalNotes) {
+      incomingNotes.push({
+        txid,
+        outputIndex: Number(n.output_index ?? 0),
+        pool: n.pool || "orchard",
+        valueZatoshis: Math.max(0, Math.round(Number(n.value ?? 0))),
+        recipientAddress: n.recipient_address ?? null,
+        addressIndex: typeof n.address_index === "number" ? n.address_index : null,
+        scope: n.scope ?? "external",
+        memo: typeof n.memo === "string" ? n.memo : null,
+        blockHeight,
+        confirmations,
+        status: statusStr || (confirmations > 0 ? "confirmed" : "mempool"),
+        datetime: Number(tx.datetime ?? 0) || 0,
+      });
+    }
+
+    if (outNotes.length > 0 || outCoins.length > 0) {
+      outgoingTransfers.push({
+        txid,
+        status: statusStr,
+        blockHeight,
+        confirmations,
+        datetime: Number(tx.datetime ?? 0) || 0,
+        outgoingNotes: outNotes,
+        outgoingCoins: outCoins,
+        memos: outNotes.map((o) => o.memo).filter(Boolean),
+      });
+    }
+
+    if (externalNotes.length > 0 || outNotes.length > 0 || outCoins.length > 0) {
+      const totalIn = externalNotes.reduce((s, n) => s + Math.max(0, Math.round(Number(n.value ?? 0))), 0);
+      const firstIn = externalNotes[0] || null;
+      const memos = externalNotes.map((n) => n.memo).filter((m) => typeof m === "string" && m.trim());
+      normalizedTxs.push({
+        txid,
+        kind: externalNotes.length > 0 ? "received" : "sent",
+        status: statusStr || (confirmations > 0 ? "confirmed" : "mempool"),
+        outgoing: externalNotes.length === 0 && (outNotes.length > 0 || outCoins.length > 0),
+        value: totalIn,
+        confirmations,
+        blockHeight,
+        datetime: Number(tx.datetime ?? 0) || 0,
+        recipientAddress: firstIn?.recipient_address ?? null,
+        addressIndex: firstIn && typeof firstIn.address_index === "number" ? firstIn.address_index : null,
+        outputIndex: firstIn && typeof firstIn.output_index === "number" ? firstIn.output_index : null,
+        scope: firstIn?.scope ?? null,
+        incomingNotes: externalNotes.map((n) => ({
+          outputIndex: Number(n.output_index ?? 0),
+          pool: n.pool || "orchard",
+          valueZatoshis: Math.max(0, Math.round(Number(n.value ?? 0))),
+          recipientAddress: n.recipient_address ?? null,
+          addressIndex: typeof n.address_index === "number" ? n.address_index : null,
+          scope: n.scope ?? "external",
+          memo: typeof n.memo === "string" ? n.memo : null,
+        })),
+        memos: [...new Set(memos)],
+      });
+    }
+  }
+
+  normalizedTxs.sort((a, b) => (b.blockHeight || 0) - (a.blockHeight || 0) || b.datetime - a.datetime);
+  reconcileObserverEvents(network, incomingNotes, { scannedHeight });
+
+  let nextScanRanges = cache.scanRanges;
+  let nextTotalBlocksScanned = cache.totalBlocksScanned;
+  let nextSyncProgress = cache.syncProgress;
+  if (syncStatusJson) {
+    const evalRes = evaluateSyncStatus(syncStatusJson);
+    if (evalRes.hasScanRanges) nextScanRanges = syncStatusJson.scan_ranges;
+    if (evalRes.totalBlocksScanned !== null) nextTotalBlocksScanned = evalRes.totalBlocksScanned;
+    nextSyncProgress = buildSyncProgressSummary(syncStatusJson, evalRes, cache.syncProgress);
+  }
+
+  cache.balances = nextBalances;
+  if (scannedHeight !== null && (cache.chainTipHeight === null || scannedHeight > cache.chainTipHeight)) {
+    cache.chainTipHeight = scannedHeight;
+  }
+  if (scannedHeight !== null) {
+    cache.walletScannedHeight = scannedHeight;
+    cache.blockHeight = scannedHeight;
+  }
+  cache.scanRanges = nextScanRanges;
+  cache.totalBlocksScanned = nextTotalBlocksScanned;
+  cache.syncProgress = nextSyncProgress;
+  cache.syncStateRange = { syncStatus: syncStatusJson, info: { latest_block_height: cache.chainTipHeight } };
+  cache.walletBirthday = readRecordedBirthday(cfg.dataDir);
+  cache.transactions = normalizedTxs;
+  cache.incomingNotes = incomingNotes;
+  cache.outgoingTransfers = outgoingTransfers;
+  cache.valueTransfersCount = incomingNotes.length;
+  cache.lastCommandCompleted = sourceLabel;
+  cache.lastWalletReadSnippet = redactSensitiveText(
+    JSON.stringify({ adapter: true, transfers: normalizedTxs.length, totalShielded: nextBalances.totalShieldedZatoshis })
+  ).slice(0, 600);
+  cache.lastWalletRefreshAt = new Date().toISOString();
+  cache.cacheRefreshOk = true;
+}
+
 async function readWalletStateIntoCache(network) {
   const cache = walletCache[network];
   try {
     const { cfg, baseArgs } = await ensureWalletInitialized(network);
+
+    const adapterBin = resolveAdapterBin();
+    if (adapterBin) {
+      const daemonState = await runAdapterDaemonCommand(network, cfg, { cmd: "wallet_state" }, COMMAND_TIMEOUT_MS).catch(() => null);
+      const adapterData =
+        daemonState ||
+        (await runStructuredAdapter(
+          ["--chain", network, "--data-dir", cfg.dataDir, "wallet-state"],
+          { timeoutMs: COMMAND_TIMEOUT_MS, network }
+        ));
+      await applyAdapterWalletStateToCache(network, cfg, adapterData);
+      return;
+    }
 
     if (!cache.addresses.unifiedAddress) {
       const addrOut = await execWalletCommand(network, ["addresses"], { nosync: true });
       cache.addresses = parseAddresses(extractJsonPayload(addrOut.stdout), addrOut.stdout, network);
     }
 
-    // Run fast single-process --nosync batch read (< 300ms) for balance, value_transfers, summaries, notes, sync status, info, and height
+    // Run fast single-process --nosync batch read (< 300ms) for balance, value_transfers, notes, sync status, info, and height
     const batchOut = await runZingoCli(["--nosync", ...baseArgs], {
-      stdinCommands: "balance\nvalue_transfers\nsummaries\nnotes\nsync status\ninfo\nheight\nquit\n",
+      stdinCommands: "balance\nvalue_transfers\nnotes\nsync status\ninfo\nheight\nquit\n",
       timeoutMs: COMMAND_TIMEOUT_MS,
       network,
     });
@@ -2847,49 +4059,80 @@ async function readWalletStateIntoCache(network) {
     const { spans, clean } = extractCompletedJsonSpans(batchOut.stdout);
     const nonJsonAll = collectNonJsonText(clean, spans);
     if (
-      /^\s*(?:unknown|unrecognized)\s+command/im.test(`${nonJsonAll}\n${batchOut.stderr || ""}`)
+      /^\s*(?:unknown|unrecognized)\s+(?:command|subcommand)/im.test(
+        `${nonJsonAll}\n${batchOut.stderr || ""}`
+      ) ||
+      /^\s*(?:Error\s*:|This session is deliberately offline|.*offline.*command|the .* command runs only)/im.test(
+        batchOut.stderr || ""
+      )
     ) {
       throw new Error(
         `zingo-cli rejected wallet state command: ${formatOutputSnippet(nonJsonAll || batchOut.stderr)}`
       );
     }
 
-    const balanceIdx = spans.findIndex((s) => isBalancePayload(s.value));
-    if (balanceIdx < 0) {
-      throw new Error("zingo-cli wallet read failed: missing valid balance JSON.");
+    const balanceFound = extractBalanceFromOutput(batchOut.stdout, spans);
+    if (!balanceFound) {
+      throw new Error("zingo-cli wallet read failed: missing valid balance output.");
     }
-    const balanceSpan = spans[balanceIdx];
-    const balanceJson = balanceSpan.value;
+    if (balanceFound.lacksShieldedView) {
+      throw new Error("zingo-cli wallet lacks shielded viewing capability for Orchard and Sapling.");
+    }
+    const balanceJson = balanceFound.balanceJson;
     const nextBalances = parseBalances(balanceJson);
     if (!Number.isFinite(nextBalances.totalShieldedZatoshis)) {
       throw new Error("zingo-cli wallet read failed: invalid numeric balance values.");
     }
 
-    // Validate the actual value_transfers response immediately following balance (never fall back to notes [])
-    const vtSpan = spans[balanceIdx + 1] || null;
-    const gapBetweenBalanceAndVt = clean.slice(
-      balanceSpan.end,
-      vtSpan ? vtSpan.start : clean.length
-    );
+    // Locate first JSON span strictly after balance (legacy JSON value_transfers OR zingolib `notes` JSON anchor)
+    const afterBalanceSpans = spans.filter((s) => s.start >= balanceFound.end);
+    const firstPostBalSpan = afterBalanceSpans[0] || null;
+
+    let valueTransfersList = null;
+    let remainingStartIdx = 0;
+
     if (
-      /(?:^\s*error\b|error\s*:|failed\s+to|corrupt|invalid)/im.test(gapBetweenBalanceAndVt)
+      balanceFound.format === "json" &&
+      firstPostBalSpan &&
+      isValueTransfersPayload(firstPostBalSpan.value)
     ) {
-      throw new Error("zingo-cli wallet read failed: invalid value_transfers output.");
+      const gapBetweenBalanceAndVt = clean.slice(balanceFound.end, firstPostBalSpan.start);
+      if (
+        /(?:^\s*error\b|error\s*:|failed\s+to|corrupt|invalid)/im.test(gapBetweenBalanceAndVt)
+      ) {
+        throw new Error("zingo-cli wallet read failed: invalid value_transfers output.");
+      }
+      valueTransfersList = Array.isArray(firstPostBalSpan.value)
+        ? firstPostBalSpan.value
+        : firstPostBalSpan.value.value_transfers;
+      const vtIdxInSpans = spans.indexOf(firstPostBalSpan);
+      remainingStartIdx = vtIdxInSpans >= 0 ? vtIdxInSpans + 1 : 0;
+    } else {
+      // Choose the LAST notes JSON span after balance that sits before sync status/info so a memo JSON cannot hijack notesAnchor
+      const notesCandidates = afterBalanceSpans.filter((s) => isNotesPayload(s.value));
+      const notesAnchor = notesCandidates[notesCandidates.length - 1] || null;
+      if (!notesAnchor) {
+        throw new Error(
+          "zingo-cli wallet read failed: missing valid notes JSON anchor after value_transfers."
+        );
+      }
+      const vtRegion = clean.slice(balanceFound.end, notesAnchor.start);
+      const parsedPlainVt = parsePlainTextValueTransfers(vtRegion);
+      if (parsedPlainVt === null) {
+        throw new Error("zingo-cli wallet read failed: invalid value_transfers output.");
+      }
+      valueTransfersList = parsedPlainVt;
+      const notesIdxInSpans = spans.indexOf(notesAnchor);
+      remainingStartIdx = notesIdxInSpans >= 0 ? notesIdxInSpans : 0;
     }
-    if (!vtSpan || !isValueTransfersPayload(vtSpan.value)) {
-      throw new Error("zingo-cli wallet read failed: missing valid value_transfers JSON.");
-    }
-    const valueTransfersList = Array.isArray(vtSpan.value)
-      ? vtSpan.value
-      : vtSpan.value.value_transfers;
 
     let syncStatusJson = null;
     let infoJson = null;
     let nextChainTipHeight = null;
     let scannedHeight = null;
-    const rawEntries = [];
+    const rawEntries = [...valueTransfersList];
 
-    for (let idx = balanceIdx + 1; idx < spans.length; idx += 1) {
+    for (let idx = remainingStartIdx; idx < spans.length; idx += 1) {
       const val = spans[idx].value;
 
       if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
@@ -3006,7 +4249,23 @@ async function readWalletStateIntoCache(network) {
     };
     cache.walletBirthday = readRecordedBirthday(cfg.dataDir);
     cache.transactions = nextTransactions;
+    cache.incomingNotes = nextTransactions
+      .filter((t) => !t.outgoing)
+      .map((t, idx) => ({
+        txid: t.txid,
+        outputIndex: t.outputIndex ?? idx,
+        pool: "orchard",
+        valueZatoshis: t.value,
+        recipientAddress: t.recipientAddress ?? null,
+        addressIndex: t.addressIndex ?? null,
+        scope: t.scope ?? null,
+        memo: t.memos?.[0] ?? null,
+        blockHeight: t.blockHeight,
+        confirmations: t.confirmations,
+        status: t.status,
+      }));
     cache.valueTransfersCount = nextValueTransfersCount;
+    reconcileObserverEvents(network, cache.incomingNotes, { scannedHeight });
     cache.lastWalletReadSnippet = redactSensitiveText(diagnosticSummary).slice(0, 600);
     cache.lastWalletRefreshAt = new Date().toISOString();
     cache.cacheRefreshOk = true;
@@ -3070,6 +4329,55 @@ async function syncAndRefreshCache(network, { syncOpts = {} } = {}) {
       if (!cache.addresses.unifiedAddress) {
         await readAddressesAndBalance(network).catch(() => { });
       }
+
+      // Preferred fast path: persistent in-process Rust LightClient daemon (PerformanceLevel::Low, no PTY churn)
+      if (await ensureAdapterDaemon(network, cfg)) {
+        await replenishOrderAddressPool(network, cfg).catch(() => { });
+        const candidates = serverCandidates[network];
+        let daemonSyncData = null;
+        let lastDaemonErr = null;
+        for (let attempt = 0; attempt < candidates.length; attempt++) {
+          const activeCfg = getNetworkConfig(network);
+          cache.lightwalletdUrl = activeCfg.server;
+          cache.processState = "polling_status";
+          cache.lastCommandSent = "daemon sync";
+          try {
+            daemonSyncData = await runAdapterDaemonCommand(
+              network,
+              activeCfg,
+              { cmd: "sync", server: activeCfg.server },
+              Math.max(INITIAL_SYNC_TIMEOUT_MS, SYNC_SAFETY_TIMEOUT_MS)
+            );
+            lastDaemonErr = null;
+            break;
+          } catch (err) {
+            lastDaemonErr = err;
+            if (!isGrpcTransportError(err) || attempt === candidates.length - 1) {
+              throw err;
+            }
+            const nextUrl = rotateLightwalletdServer(network);
+            console.warn(
+              `[trustpay-shielded-relayer] ${network} daemon sync gRPC error on ${activeCfg.server}; rotating to ${nextUrl}:`,
+              err instanceof Error ? err.message : String(err)
+            );
+          }
+        }
+        if (lastDaemonErr) throw lastDaemonErr;
+        if (daemonSyncData) {
+          await applyAdapterWalletStateToCache(network, cfg, daemonSyncData, "daemon sync");
+          cache.walletPersisted = hasPersistedWallet(cfg.dataDir);
+          cache.processState = "completed";
+          cache.synced = cache.cacheRefreshOk === true;
+          if (cache.synced) {
+            cache.lastSyncedAt = new Date().toISOString();
+            cache.lastSyncedMs = Date.now();
+            cache.lastError = null;
+          }
+          await replenishOrderAddressPool(network, cfg).catch(() => { });
+          return;
+        }
+      }
+
       let preSyncSnapshot = null;
       if (walletExistedBeforeSync && !recreated) {
         preSyncSnapshot = await readPreSyncStatusIntoCache(network).catch(() => null);
@@ -3211,15 +4519,35 @@ async function performRescan(network, _requestedBirthday, { syncOpts = {} } = {}
   }
 }
 
-function findMatchingDepositInCache(network, { expectedZats, cleanTxid, expectedMemo, tolerance, minConfirmations }) {
+function findMatchingDepositInCache(
+  network,
+  {
+    expectedZats,
+    cleanTxid,
+    expectedMemo,
+    expectedAddress = null,
+    expectedAddressIndex = null,
+    tolerance = 0,
+    minConfirmations = 0,
+  }
+) {
   const cache = walletCache[network];
+  const reqAddr = typeof expectedAddress === "string" && expectedAddress.trim() ? expectedAddress.trim() : null;
+  const reqAddrIdx =
+    expectedAddressIndex !== null && expectedAddressIndex !== undefined && Number.isFinite(Number(expectedAddressIndex))
+      ? Number(expectedAddressIndex)
+      : null;
+
   for (const entry of cache.transactions) {
     const entryTxid = String(entry.txid || entry.transaction_id || "").toLowerCase();
     const reversedTxid = reverseHexBytes(entryTxid);
     const kind = String(entry.kind || entry.tx_type || "").toLowerCase();
-    if (entry.outgoing === true || (kind && /sent|outgoing/.test(kind))) continue;
+    const statusLower = String(entry.status || "").toLowerCase();
+    if (entry.outgoing === true || (kind && /^(?:sent|outgoing)$/.test(kind))) continue;
+    if (cleanTxid && entryTxid !== cleanTxid && reversedTxid !== cleanTxid) continue;
 
-    const valueZats = Number(
+    // Resolve recipient address & incoming value from per-note data when available
+    let valueZats = Number(
       entry.value ??
       entry.amount ??
       entry.received_amount ??
@@ -3227,30 +4555,124 @@ function findMatchingDepositInCache(network, { expectedZats, cleanTxid, expected
       entry.sapling_value ??
       0
     );
-    const confirmations = Number(
-      entry.confirmations ?? (entry.unconfirmed === true || entry.status === "pending" ? 0 : 1)
-    );
+    let matchedAddr = entry.recipientAddress ?? null;
+    let matchedAddrIdx = entry.addressIndex ?? null;
+
+    let addressVerified = false;
+    let matchedOutputs = [];
+    if ((reqAddr || reqAddrIdx !== null) && Array.isArray(entry.incomingNotes) && entry.incomingNotes.length > 0) {
+      const matchingNotes = entry.incomingNotes.filter(
+        (n) =>
+          (reqAddr && n.recipientAddress === reqAddr) ||
+          (reqAddrIdx !== null && n.addressIndex === reqAddrIdx)
+      );
+      if (matchingNotes.length === 0) {
+        if (cleanTxid) {
+          return {
+            verified: false,
+            found: true,
+            wrongRecipient: true,
+            txid: cleanTxid,
+            receivedZatoshis: 0,
+            confirmations: Number(entry.confirmations ?? 0),
+            error: "Transaction does not pay this order's designated escrow receiving address.",
+          };
+        }
+        continue;
+      }
+      addressVerified = true;
+      matchedOutputs = matchingNotes.map((n) => ({
+        outputIndex: Number.isInteger(n.outputIndex) ? n.outputIndex : Number(n.outputIndex ?? 0),
+        valueZatoshis: Math.max(0, Math.round(Number(n.valueZatoshis ?? 0))),
+        recipientAddress: n.recipientAddress ?? reqAddr,
+        addressIndex: typeof n.addressIndex === "number" ? n.addressIndex : reqAddrIdx,
+        pool: n.pool || "orchard",
+      }));
+      valueZats = matchedOutputs.reduce((s, o) => s + o.valueZatoshis, 0);
+      matchedAddr = matchedOutputs[0].recipientAddress ?? reqAddr;
+      matchedAddrIdx = matchedOutputs[0].addressIndex ?? reqAddrIdx;
+    } else if (reqAddr || reqAddrIdx !== null) {
+      const addrMatches =
+        (reqAddr && matchedAddr === reqAddr) ||
+        (reqAddrIdx !== null && matchedAddrIdx === reqAddrIdx);
+      if (addrMatches) {
+        addressVerified = true;
+      } else {
+        if (matchedAddr !== null || matchedAddrIdx !== null) {
+          if (cleanTxid) {
+            return {
+              verified: false,
+              found: true,
+              wrongRecipient: true,
+              txid: cleanTxid,
+              receivedZatoshis: 0,
+              confirmations: Number(entry.confirmations ?? 0),
+              error: "Transaction paid a different escrow receiving address.",
+            };
+          }
+          continue;
+        }
+        // When legacy zingo-cli cannot report incoming recipient address, require explicit expectedMemo OR cleanTxid
+        if (!cleanTxid && !expectedMemo) {
+          continue;
+        }
+      }
+    }
+
     const entryMemos = Array.isArray(entry.memos)
       ? entry.memos.map(String).join(" ")
       : String(entry.memo || "");
+    if (!addressVerified && expectedMemo && !entryMemos.includes(String(expectedMemo))) {
+      continue;
+    }
 
-    if (cleanTxid && entryTxid !== cleanTxid && reversedTxid !== cleanTxid) continue;
-    if (expectedMemo && !cleanTxid && !entryMemos.includes(String(expectedMemo))) continue;
-
+    const confirmations = Number(
+      entry.confirmations ??
+      (entry.unconfirmed === true ||
+        statusLower === "pending" ||
+        statusLower === "mempool" ||
+        statusLower === "transmitted" ||
+        statusLower === "calculated" ||
+        statusLower === "failed"
+        ? 0
+        : 1)
+    );
     const matchedTxid = cleanTxid || entryTxid;
 
+    if (statusLower === "failed") {
+      return {
+        verified: false,
+        found: true,
+        reorged: true,
+        txid: matchedTxid,
+        receivedZatoshis: valueZats,
+        confirmations: 0,
+        status: "REORGED",
+        error: "Transaction was failed or invalidated by a chain reorganization.",
+      };
+    }
+
+    const primaryOutputIndex =
+      matchedOutputs[0]?.outputIndex ??
+      (Number.isInteger(entry.outputIndex) ? entry.outputIndex : 0);
+
     if (expectedZats > 0 && valueZats < expectedZats - tolerance) {
-      if (cleanTxid) {
-        return {
-          verified: false,
-          found: true,
-          txid: matchedTxid,
-          receivedZatoshis: valueZats,
-          confirmations,
-          error: `Underpaid shielded deposit: received ${valueZats} zatoshis, expected ${expectedZats} zatoshis.`,
-        };
-      }
-      continue;
+      return {
+        verified: false,
+        found: true,
+        underpaid: true,
+        txid: matchedTxid,
+        outputIndex: primaryOutputIndex,
+        matchedOutputs,
+        receivedZatoshis: valueZats,
+        expectedZatoshis: expectedZats,
+        confirmations,
+        blockHeight: entry.blockHeight ?? null,
+        recipientAddress: matchedAddr,
+        addressIndex: matchedAddrIdx,
+        addressVerified,
+        error: `Underpaid shielded deposit: received ${valueZats} zatoshis, expected ${expectedZats} zatoshis.`,
+      };
     }
 
     if (confirmations < minConfirmations) {
@@ -3258,8 +4680,18 @@ function findMatchingDepositInCache(network, { expectedZats, cleanTxid, expected
         verified: false,
         found: true,
         txid: matchedTxid,
+        outputIndex: primaryOutputIndex,
+        matchedOutputs,
         receivedZatoshis: valueZats,
+        expectedZatoshis: expectedZats,
+        overpaid: expectedZats > 0 && valueZats > expectedZats + tolerance,
+        excessZatoshis: expectedZats > 0 && valueZats > expectedZats ? valueZats - expectedZats : 0,
         confirmations,
+        blockHeight: entry.blockHeight ?? null,
+        recipientAddress: matchedAddr,
+        addressIndex: matchedAddrIdx,
+        addressVerified,
+        status: entry.blockHeight ? "CONFIRMING" : "PAYMENT_DETECTED",
         error: `Deposit seen (${confirmations}/${minConfirmations} confirmations).`,
       };
     }
@@ -3269,8 +4701,18 @@ function findMatchingDepositInCache(network, { expectedZats, cleanTxid, expected
         verified: true,
         found: true,
         txid: matchedTxid,
+        outputIndex: primaryOutputIndex,
+        matchedOutputs,
         receivedZatoshis: valueZats,
+        expectedZatoshis: expectedZats,
+        overpaid: expectedZats > 0 && valueZats > expectedZats + tolerance,
+        excessZatoshis: expectedZats > 0 && valueZats > expectedZats ? valueZats - expectedZats : 0,
         confirmations,
+        blockHeight: entry.blockHeight ?? null,
+        recipientAddress: matchedAddr,
+        addressIndex: matchedAddrIdx,
+        addressVerified,
+        status: "CONFIRMED",
         network,
       };
     }
@@ -3349,6 +4791,17 @@ function formatNetworkHealth(cache) {
     spendableShieldedZatoshis: Number(cache.balances?.spendableShieldedZatoshis ?? 0),
     unconfirmedBalanceZatoshis: Number(cache.balances?.unconfirmedShieldedZatoshis ?? 0),
     valueTransfersCount: Number(cache.valueTransfersCount ?? 0),
+    derivedAddressesCount: Array.isArray(cache.derivedAddresses) ? cache.derivedAddresses.length : 0,
+    adapterEnabled: Boolean(resolveAdapterBin()),
+    observerCheckpoint: {
+      checkpointEpoch: cache.observerCheckpoint?.checkpointEpoch || null,
+      lastEventSeq: Number(cache.observerCheckpoint?.lastEventSeq ?? 0),
+      reorgCount: Number(cache.observerCheckpoint?.reorgCount ?? 0),
+      knownNotesCount: cache.observerCheckpoint?.knownNotes
+        ? Object.keys(cache.observerCheckpoint.knownNotes).length
+        : 0,
+      updatedAt: cache.observerCheckpoint?.updatedAt || null,
+    },
     recentTxIds: getRecentIncomingTxIds(cache.transactions, 10),
     lastWalletReadSnippet: cache.lastWalletReadSnippet
       ? redactSensitiveText(cache.lastWalletReadSnippet)
@@ -3433,6 +4886,9 @@ app.get("/api/diagnostics", (_req, res) => {
     spendableShieldedZatoshis: activeHealth.spendableShieldedZatoshis,
     unconfirmedBalanceZatoshis: activeHealth.unconfirmedBalanceZatoshis,
     valueTransfersCount: activeHealth.valueTransfersCount,
+    adapterEnabled: activeHealth.adapterEnabled,
+    derivedAddressesCount: activeHealth.derivedAddressesCount,
+    observerCheckpoint: activeHealth.observerCheckpoint,
     recentTxIds: activeHealth.recentTxIds,
     lastWalletReadSnippet: activeHealth.lastWalletReadSnippet,
     lastOutputSnippet: activeHealth.lastOutputSnippet,
@@ -3545,21 +5001,538 @@ async function handleRescan(req, res) {
 app.post("/api/rescan", handleRescan);
 app.post("/rescan", checkBearerAuth, handleRescan);
 
-// Non-blocking deposit verification reading from cached background-synced wallet state (< 50ms)
+const ADDRESS_POOL_TARGET = Math.max(0, Number(process.env.ZCASH_ADDRESS_POOL_SIZE ?? 8));
+
+function getAddressPoolPath(network) {
+  return path.join(DATA_DIR, `address-pool-${network}.json`);
+}
+
+function loadAddressPool(network) {
+  const filePath = getAddressPoolPath(network);
+  try {
+    if (!fs.existsSync(filePath)) {
+      return { assigned: [], available: [] };
+    }
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    return {
+      assigned: Array.isArray(parsed?.assigned)
+        ? parsed.assigned.filter((a) => typeof a === "string" && a.trim())
+        : [],
+      available: Array.isArray(parsed?.available)
+        ? parsed.available.filter(
+            (e) =>
+              e &&
+              typeof e.encodedAddress === "string" &&
+              e.encodedAddress.trim() &&
+              Number(e.addressIndex ?? 0) > 0
+          )
+        : [],
+    };
+  } catch {
+    return { assigned: [], available: [] };
+  }
+}
+
+function saveAddressPool(network, pool) {
+  if (!DATA_DIR_STATE.available) return;
+  const filePath = getAddressPoolPath(network);
+  const tmpPath = `${filePath}.${process.pid}.tmp`;
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(tmpPath, JSON.stringify(pool, null, 2));
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup
+    }
+    console.warn(
+      `[trustpay-shielded-relayer] ${network} address pool write warning:`,
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+}
+
+function recordAssignedOrderAddress(network, addr) {
+  if (typeof addr !== "string" || !addr.trim()) return;
+  const clean = addr.trim();
+  const pool = loadAddressPool(network);
+  if (!pool.assigned.includes(clean)) {
+    pool.assigned.push(clean);
+  }
+  pool.available = pool.available.filter((e) => e.encodedAddress !== clean);
+  saveAddressPool(network, pool);
+}
+
+function popPooledOrderAddress(network) {
+  const cache = walletCache[network];
+  const pool = loadAddressPool(network);
+  if (pool.available.length === 0) return null;
+
+  const usedNotes = new Set(
+    (cache.incomingNotes || [])
+      .map((n) => (typeof n?.recipientAddress === "string" ? n.recipientAddress.trim() : ""))
+      .filter(Boolean)
+  );
+  const assignedSet = new Set(pool.assigned);
+  if (cache.addresses?.unifiedAddress) {
+    assignedSet.add(cache.addresses.unifiedAddress.trim());
+  }
+
+  let chosen = null;
+  const remaining = [];
+  for (const item of pool.available) {
+    const check = validateAddressForNetwork(item.encodedAddress, network);
+    if (
+      !chosen &&
+      check.valid &&
+      check.shielded &&
+      Number(item.addressIndex ?? 0) > 0 &&
+      !assignedSet.has(item.encodedAddress) &&
+      !usedNotes.has(item.encodedAddress)
+    ) {
+      chosen = item;
+      continue;
+    }
+    if (!assignedSet.has(item.encodedAddress) && !usedNotes.has(item.encodedAddress)) {
+      remaining.push(item);
+    }
+  }
+
+  if (!chosen) {
+    saveAddressPool(network, { assigned: pool.assigned, available: remaining });
+    return null;
+  }
+
+  pool.assigned.push(chosen.encodedAddress);
+  pool.available = remaining;
+  saveAddressPool(network, pool);
+
+  if (!cache.derivedAddresses.some((d) => d.encodedAddress === chosen.encodedAddress)) {
+    cache.derivedAddresses.push({
+      encodedAddress: chosen.encodedAddress,
+      addressIndex: chosen.addressIndex ?? null,
+    });
+  }
+  return {
+    address: chosen.encodedAddress,
+    encodedAddress: chosen.encodedAddress,
+    addressIndex: typeof chosen.addressIndex === "number" ? chosen.addressIndex : null,
+    kind: chosen.kind || "orchard_unified",
+    scope: chosen.scope || "external",
+    pooled: true,
+  };
+}
+
+async function replenishOrderAddressPool(network, cfg, targetCount = ADDRESS_POOL_TARGET) {
+  if (targetCount <= 0) return;
+  const pool = loadAddressPool(network);
+  if (pool.available.length >= targetCount) return;
+
+  const ready = await ensureAdapterDaemon(network, cfg).catch(() => false);
+  if (!ready) return;
+
+  const cache = walletCache[network];
+  const knownAddresses = new Set([
+    ...pool.assigned,
+    ...pool.available.map((e) => e.encodedAddress),
+    ...(cache.incomingNotes || []).map((n) => n?.recipientAddress).filter(Boolean),
+  ]);
+  if (cache.addresses?.unifiedAddress) {
+    knownAddresses.add(cache.addresses.unifiedAddress);
+  }
+
+  let added = 0;
+  while (pool.available.length < targetCount && added < targetCount) {
+    const derived = await runAdapterDaemonCommand(
+      network,
+      cfg,
+      { cmd: "derive_address" },
+      Math.min(10_000, COMMAND_TIMEOUT_MS)
+    ).catch(() => null);
+    if (!derived) break;
+
+    const rawAddress =
+      typeof derived.encodedAddress === "string" && derived.encodedAddress.trim()
+        ? derived.encodedAddress.trim()
+        : typeof derived.address === "string" && derived.address.trim()
+          ? derived.address.trim()
+          : null;
+    const addrCheck = validateAddressForNetwork(rawAddress, network);
+    const addrIdx = typeof derived.addressIndex === "number" ? derived.addressIndex : null;
+    if (!addrCheck.valid || !addrCheck.shielded || addrIdx === 0 || knownAddresses.has(rawAddress)) {
+      if (rawAddress) knownAddresses.add(rawAddress);
+      added += 1;
+      continue;
+    }
+
+    knownAddresses.add(rawAddress);
+    const entry = {
+      encodedAddress: rawAddress,
+      addressIndex: addrIdx,
+      kind: derived.kind || "orchard_unified",
+      scope: derived.scope || "external",
+    };
+    pool.available.push(entry);
+    if (!cache.derivedAddresses.some((d) => d.encodedAddress === rawAddress)) {
+      cache.derivedAddresses.push({
+        encodedAddress: rawAddress,
+        addressIndex: addrIdx,
+      });
+    }
+    added += 1;
+  }
+
+  if (added > 0) {
+    await runAdapterDaemonCommand(network, cfg, { cmd: "flush" }, 10_000).catch(() => { });
+    saveAddressPool(network, pool);
+  }
+}
+
+async function deriveOrderAddress(network) {
+  const cache = walletCache[network];
+  if (!cache?.configured) {
+    throw new Error(`ZCASH_${network.toUpperCase()}_VAULT_SEED is not configured on the relayer.`);
+  }
+
+  // While background sync holds the network lock, hand out a pre-derived unused Orchard address in <5ms
+  if (cache.isSyncing) {
+    const pooled = popPooledOrderAddress(network);
+    if (pooled) return pooled;
+  }
+
+  try {
+    return await enqueueNetworkTaskWithTimeout(network, 8000, async () => {
+      const { cfg } = await ensureWalletInitialized(network);
+      const adapterBin = resolveAdapterBin();
+      if (adapterBin) {
+        const daemonDerived = await runAdapterDaemonCommand(
+          network,
+          cfg,
+          { cmd: "derive_address" },
+          COMMAND_TIMEOUT_MS
+        ).catch(() => null);
+        const derived =
+          daemonDerived ||
+          (await runStructuredAdapter(
+            ["--chain", network, "--data-dir", cfg.dataDir, "derive-address"],
+            { timeoutMs: COMMAND_TIMEOUT_MS, network }
+          ));
+        const rawAddress =
+          typeof derived?.encodedAddress === "string" && derived.encodedAddress.trim()
+            ? derived.encodedAddress.trim()
+            : typeof derived?.address === "string" && derived.address.trim()
+              ? derived.address.trim()
+              : null;
+        const addrCheck = validateAddressForNetwork(rawAddress, network);
+        if (!addrCheck.valid || !addrCheck.shielded) {
+          throw new Error(`Adapter derived invalid ${network} shielded address.`);
+        }
+        const entry = {
+          address: rawAddress,
+          encodedAddress: rawAddress,
+          addressIndex:
+            typeof derived.addressIndex === "number" ? derived.addressIndex : null,
+          kind: derived.kind || "orchard_unified",
+          scope: derived.scope || "external",
+        };
+        recordAssignedOrderAddress(network, entry.address);
+        if (!cache.derivedAddresses.some((d) => d.encodedAddress === entry.address)) {
+          cache.derivedAddresses.push({
+            encodedAddress: entry.address,
+            addressIndex: entry.addressIndex,
+          });
+        }
+        await replenishOrderAddressPool(network, cfg).catch(() => { });
+        return entry;
+      }
+
+      // Legacy CLI fallback: `new_address o`
+      const out = await execWalletCommand(network, ["new_address", "o"], { nosync: true });
+      const parsed = extractJsonPayload(out.stdout);
+      const cleanText = stripAnsiAndControl(out.stdout || "");
+      const uPattern = network === "mainnet" ? /u1[0-9a-z]{50,}/ : /utest1[0-9a-z]{50,}/;
+      const candidate =
+        parsed?.encoded_address ||
+        parsed?.address ||
+        (Array.isArray(parsed) && parsed[0]?.encoded_address) ||
+        (cleanText.match(uPattern)?.[0] ?? null);
+      const addrCheck = validateAddressForNetwork(candidate, network);
+      if (!addrCheck.valid || !addrCheck.shielded) {
+        throw new Error(
+          `zingo-cli new_address o did not return a valid ${network} unified address.`
+        );
+      }
+      const idx =
+        typeof parsed?.address_index === "number"
+          ? parsed.address_index
+          : Array.isArray(parsed) && typeof parsed[0]?.address_index === "number"
+            ? parsed[0].address_index
+            : null;
+      const cleanCandidate = String(candidate).trim();
+      recordAssignedOrderAddress(network, cleanCandidate);
+      if (!cache.derivedAddresses.some((d) => d.encodedAddress === cleanCandidate)) {
+        cache.derivedAddresses.push({
+          encodedAddress: cleanCandidate,
+          addressIndex: idx,
+        });
+      }
+      return {
+        address: cleanCandidate,
+        encodedAddress: cleanCandidate,
+        addressIndex: idx,
+        kind: "orchard_unified",
+        scope: "external",
+      };
+    });
+  } catch (err) {
+    if (err instanceof RelayerBusyError || err?.name === "RelayerBusyError") {
+      const pooled = popPooledOrderAddress(network);
+      if (pooled) return pooled;
+    }
+    throw err;
+  }
+}
+
+async function handleDeriveAddress(req, res) {
+  const { network: rawNetwork, orderId } = req.body || {};
+  const network = rawNetwork === "mainnet" ? "mainnet" : "testnet";
+  const cache = walletCache[network];
+  if (!cache.configured) {
+    return res.status(400).json({
+      ok: false,
+      success: false,
+      error: `ZCASH_${network.toUpperCase()}_VAULT_SEED is not configured on the relayer.`,
+    });
+  }
+  try {
+    const derived = await deriveOrderAddress(network);
+    return res.json({
+      ok: true,
+      success: true,
+      network,
+      orderId: typeof orderId === "string" ? orderId : null,
+      ...derived,
+    });
+  } catch (err) {
+    if (err instanceof RelayerBusyError || err?.name === "RelayerBusyError") {
+      res.setHeader("Retry-After", String(err.retryAfterSeconds || 5));
+      return res.status(503).json({
+        ok: false,
+        success: false,
+        busy: true,
+        retryAfterSeconds: err.retryAfterSeconds || 5,
+        error: sanitizeErrorMessage(err),
+      });
+    }
+    return res.status(502).json({
+      ok: false,
+      success: false,
+      error: sanitizeErrorMessage(err),
+    });
+  }
+}
+
+app.post("/api/derive-address", handleDeriveAddress);
+app.post("/derive-address", checkBearerAuth, handleDeriveAddress);
+
+function handlePaymentEvents(req, res) {
+  const network = req.query.network === "mainnet" ? "mainnet" : "testnet";
+  const cache = walletCache[network];
+  if (!cache.observerCheckpoint.updatedAt && cache.dataDir) {
+    loadObserverCheckpoint(network);
+  }
+  const sinceSeqRaw = Number(req.query.sinceSeq ?? req.query.since ?? 0);
+  const sinceSeq = Number.isFinite(sinceSeqRaw) && sinceSeqRaw >= 0 ? Math.floor(sinceSeqRaw) : 0;
+  const limitRaw = Number(req.query.limit ?? 100);
+  const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(500, Math.floor(limitRaw)) : 100;
+
+  const cp = cache.observerCheckpoint || {
+    checkpointEpoch: null,
+    lastEventSeq: 0,
+    reorgCount: 0,
+    events: [],
+    knownNotes: {},
+  };
+  const allEvents = Array.isArray(cp.events) ? cp.events : [];
+  const filtered = allEvents.filter((ev) => Number(ev.eventSeq ?? 0) > sinceSeq).slice(0, limit);
+
+  return res.json({
+    ok: true,
+    success: true,
+    network,
+    synced: cache.synced,
+    isSyncing: cache.isSyncing,
+    lastSyncedAt: cache.lastSyncedAt,
+    chainTipHeight: cache.chainTipHeight,
+    walletScannedHeight: cache.walletScannedHeight ?? cache.blockHeight,
+    checkpointEpoch: cp.checkpointEpoch || null,
+    lastEventSeq: Number(cp.lastEventSeq ?? 0),
+    reorgCount: Number(cp.reorgCount ?? 0),
+    knownNotesCount: cp.knownNotes ? Object.keys(cp.knownNotes).length : 0,
+    events: filtered,
+  });
+}
+
+app.get("/api/payments/events", handlePaymentEvents);
+app.get("/payments/events", checkBearerAuth, handlePaymentEvents);
+
+// Instant single-TXID read-only verification via gRPC GetTransaction + local note decryption
+// Runs independently of the background sync queue so pasted TXIDs verify immediately (<300ms)
+async function verifyTxidDirect(network, cleanTxid) {
+  const adapterBin = resolveAdapterBin();
+  if (!adapterBin || !/^[a-f0-9]{64}$/i.test(cleanTxid || "")) return null;
+  const cfg = getNetworkConfig(network);
+  if (!hasPersistedWallet(cfg.dataDir)) return null;
+
+  const candidates = serverCandidates[network];
+  for (let attempt = 0; attempt < candidates.length; attempt++) {
+    const serverUrl = getNetworkConfig(network).server;
+    try {
+      const daemonRes = !walletCache[network]?.isSyncing
+        ? await runAdapterDaemonCommand(
+            network,
+            cfg,
+            { cmd: "verify_txid", txid: cleanTxid, server: serverUrl },
+            Math.min(20_000, COMMAND_TIMEOUT_MS)
+          )
+        : null;
+      const res =
+        daemonRes !== null
+          ? daemonRes
+          : await runStructuredAdapter(
+            [
+              "--chain",
+              network,
+              "--server",
+              serverUrl,
+              "--data-dir",
+              cfg.dataDir,
+              "verify-txid",
+              "--txid",
+              cleanTxid,
+            ],
+            { timeoutMs: Math.min(20_000, COMMAND_TIMEOUT_MS), network }
+          );
+      if (!res || res.ok !== true) return null;
+      if (!res.found) return { found: false, txid: cleanTxid, chainTipHeight: toFiniteNumberOrNull(res.chainTipHeight) };
+
+      const cache = walletCache[network];
+      const blockHeight = toFiniteNumberOrNull(res.blockHeight) || null;
+      const tipHeight = toFiniteNumberOrNull(res.chainTipHeight);
+      if (tipHeight !== null && (cache.chainTipHeight === null || tipHeight > cache.chainTipHeight)) {
+        cache.chainTipHeight = tipHeight;
+      }
+      const statusStr = String(res.status || (blockHeight ? "confirmed" : "mempool")).toLowerCase();
+      const confirmations = Math.max(0, Number(res.confirmations ?? (blockHeight ? 1 : 0)));
+      const notes = [
+        ...(Array.isArray(res.incomingNotes) ? res.incomingNotes : []),
+        ...(Array.isArray(res.incomingCoins) ? res.incomingCoins : []),
+      ].filter((n) => String(n.scope || "external").toLowerCase() !== "internal");
+
+      const normalizedIncomingNotes = notes.map((n) => ({
+        outputIndex: Number(n.output_index ?? 0),
+        pool: n.pool || "orchard",
+        valueZatoshis: Math.max(0, Math.round(Number(n.value ?? 0))),
+        recipientAddress: n.recipient_address ?? null,
+        addressIndex: typeof n.address_index === "number" ? n.address_index : null,
+        scope: n.scope ?? "external",
+        memo: typeof n.memo === "string" ? n.memo : null,
+      }));
+      const totalIn = normalizedIncomingNotes.reduce((s, n) => s + n.valueZatoshis, 0);
+      const firstIn = normalizedIncomingNotes[0] || null;
+      const memos = normalizedIncomingNotes.map((n) => n.memo).filter((m) => typeof m === "string" && m.trim());
+
+      const txEntry = {
+        txid: cleanTxid,
+        kind: "received",
+        status: statusStr,
+        outgoing: false,
+        value: totalIn,
+        confirmations,
+        blockHeight,
+        datetime: Math.floor(Date.now() / 1000),
+        recipientAddress: firstIn?.recipientAddress ?? null,
+        addressIndex: firstIn?.addressIndex ?? null,
+        outputIndex: firstIn?.outputIndex ?? null,
+        scope: firstIn?.scope ?? null,
+        incomingNotes: normalizedIncomingNotes,
+        memos: [...new Set(memos)],
+      };
+
+      const existingIdx = cache.transactions.findIndex((t) => String(t.txid || "").toLowerCase() === cleanTxid);
+      if (existingIdx >= 0) {
+        cache.transactions[existingIdx] = txEntry;
+      } else {
+        cache.transactions.unshift(txEntry);
+      }
+      for (const n of normalizedIncomingNotes) {
+        const obsNote = {
+          txid: cleanTxid,
+          ...n,
+          blockHeight,
+          confirmations,
+          status: statusStr,
+          datetime: txEntry.datetime,
+        };
+        const noteIdx = cache.incomingNotes.findIndex(
+          (prev) => prev.txid === cleanTxid && Number(prev.outputIndex ?? 0) === n.outputIndex
+        );
+        if (noteIdx >= 0) cache.incomingNotes[noteIdx] = obsNote;
+        else cache.incomingNotes.push(obsNote);
+      }
+
+      if (normalizedIncomingNotes.length > 0) {
+        reconcileObserverEvents(
+          network,
+          normalizedIncomingNotes.map((n) => ({
+            txid: cleanTxid,
+            ...n,
+            blockHeight,
+            confirmations,
+            status: statusStr,
+            datetime: txEntry.datetime,
+          })),
+          { scannedHeight: cache.walletScannedHeight ?? blockHeight }
+        );
+      }
+
+      return { found: true, txid: cleanTxid, incomingCount: normalizedIncomingNotes.length };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err || "");
+      // Unsupported by older binary or mock adapter -> gracefully return null
+      if (/unrecognized|unknown adapter cmd|unexpected argument/i.test(msg)) {
+        return null;
+      }
+      if (isGrpcTransportError(err) && attempt < candidates.length - 1) {
+        rotateLightwalletdServer(network);
+        continue;
+      }
+      return null;
+    }
+  }
+  return null;
+}
+
+// Non-blocking deposit verification reading from cached background-synced wallet state (< 50ms),
+// with instant direct lightwalletd GetTransaction fallback whenever a manual txid is supplied!
 async function handleVerifyDeposit(req, res) {
   const {
     network: rawNetwork,
     expectedAmountZatoshis,
     txid: rawTxid,
     memo: expectedMemo,
-    toleranceZatoshis = 1000,
+    expectedAddress,
+    expectedAddressIndex,
+    toleranceZatoshis = 0,
     minConfirmations: rawMinConfirmations,
   } = req.body || {};
 
   const envMinConfirmations =
     process.env.ZCASH_ALLOW_UNCONFIRMED_UTXOS === "true"
       ? 0
-      : Number(process.env.ZCASH_MIN_DEPOSIT_CONFIRMATIONS || 0);
+      : Number(process.env.ZCASH_MIN_DEPOSIT_CONFIRMATIONS ?? DEFAULT_OBSERVER_CONFIRMATIONS);
   const minConfirmations =
     rawMinConfirmations !== undefined && rawMinConfirmations !== null
       ? Math.max(0, Number(rawMinConfirmations))
@@ -3586,9 +5559,41 @@ async function handleVerifyDeposit(req, res) {
     expectedZats,
     cleanTxid,
     expectedMemo,
+    expectedAddress,
+    expectedAddressIndex,
     tolerance,
     minConfirmations,
   });
+
+  // If caller provided a specific 64-hex txid and cache doesn't confirm it yet (e.g. syncing / 0-conf),
+  // perform instant single-tx lookup & decryption directly from lightwalletd without blocking on sync!
+  if (cleanTxid && (!match || !match.verified)) {
+    const directCheck = await verifyTxidDirect(network, cleanTxid).catch(() => null);
+    if (directCheck?.found) {
+      match = findMatchingDepositInCache(network, {
+        expectedZats,
+        cleanTxid,
+        expectedMemo,
+        expectedAddress,
+        expectedAddressIndex,
+        tolerance,
+        minConfirmations,
+      });
+      if (!match && directCheck.incomingCount === 0) {
+        return res.json({
+          ok: true,
+          success: true,
+          verified: false,
+          found: true,
+          wrongRecipient: true,
+          txid: cleanTxid,
+          receivedZatoshis: 0,
+          confirmations: 0,
+          error: `Transaction ${cleanTxid.slice(0, 12)}… does not decrypt to any address in the ${network} Escrow Vault.`,
+        });
+      }
+    }
+  }
 
   if (match) {
     if (Date.now() - cache.lastSyncedMs > SYNC_INTERVAL_MS) {
@@ -3599,8 +5604,11 @@ async function handleVerifyDeposit(req, res) {
       success: true,
       ...match,
       syncing: cache.isSyncing,
+      synced: cache.synced,
       lastSyncedAt: cache.lastSyncedAt,
-      blockHeight: cache.blockHeight,
+      chainTipHeight: cache.chainTipHeight,
+      walletScannedHeight: cache.walletScannedHeight ?? cache.blockHeight,
+      blockHeight: match.blockHeight ?? cache.walletScannedHeight ?? cache.blockHeight,
     });
   }
 
@@ -3643,7 +5651,7 @@ app.post("/api/verify-deposit", handleVerifyDeposit);
 app.post("/verify-deposit", checkBearerAuth, handleVerifyDeposit);
 
 async function handleRelease(req, res) {
-  const { network: rawNetwork, orderId, toAddress, amountZatoshis, memo } = req.body || {};
+  const { network: rawNetwork, orderId, idempotencyKey, toAddress, amountZatoshis, memo } = req.body || {};
   const network = rawNetwork === "mainnet" ? "mainnet" : rawNetwork === "testnet" ? "testnet" : null;
 
   if (!network) {
@@ -3658,26 +5666,148 @@ async function handleRelease(req, res) {
     });
   }
 
-  const payoutZats = Math.round(Number(amountZatoshis));
-  if (!Number.isFinite(payoutZats) || payoutZats <= 0) {
+  const rawAmountStr =
+    typeof amountZatoshis === "string"
+      ? amountZatoshis.trim()
+      : Number.isSafeInteger(amountZatoshis)
+        ? String(amountZatoshis)
+        : "";
+  if (!/^\d+$/.test(rawAmountStr)) {
     return res.status(400).json({
       success: false,
-      error: "amountZatoshis must be a positive integer.",
+      error: "amountZatoshis must be an exact positive integer (zatoshis).",
+    });
+  }
+  const payoutZats = Number(rawAmountStr);
+  if (!Number.isSafeInteger(payoutZats) || payoutZats <= 0) {
+    return res.status(400).json({
+      success: false,
+      error: "amountZatoshis must be a positive safe integer.",
+    });
+  }
+
+  const recipient = toAddress.trim();
+  const cleanOrderId = typeof orderId === "string" && orderId.trim() ? orderId.trim() : null;
+  const cleanIdempotencyKey =
+    typeof idempotencyKey === "string" && idempotencyKey.trim()
+      ? idempotencyKey.trim()
+      : cleanOrderId
+        ? `order:${cleanOrderId}`
+        : `payout:${recipient}:${payoutZats}`;
+  const memoArg =
+    addrCheck.shielded && typeof memo === "string" && memo.trim()
+      ? memo.trim().slice(0, 500)
+      : addrCheck.shielded && cleanOrderId
+        ? `TrustPay Escrow Payout (${cleanOrderId})`
+        : null;
+
+  // Fast pre-queue check: if durable payout ledger already confirmed a broadcast txid, return idempotently
+  const preExisting = getPayoutLedgerEntry(network, {
+    idempotencyKey: cleanIdempotencyKey,
+    orderId: cleanOrderId,
+  });
+  if (preExisting?.status === "BROADCAST" && /^[a-f0-9]{64}$/i.test(String(preExisting.txid || ""))) {
+    const prevTxid = String(preExisting.txid).toLowerCase();
+    return res.json({
+      success: true,
+      reconciled: true,
+      txid: prevTxid,
+      network,
+      explorerUrl: `${EXPLORER_BASES[network]}/${prevTxid}`,
+      amountZatoshis: payoutZats,
+      shielded: addrCheck.shielded,
+      status: "confirmed",
+    });
+  }
+
+  if (
+    preExisting?.status === "PREPARED" &&
+    preExisting.updatedAt &&
+    Date.now() - Date.parse(preExisting.updatedAt) < 25_000 &&
+    activeQueueDepth[network] > 0
+  ) {
+    return res.status(202).json({
+      success: true,
+      pending: true,
+      status: "RELEASE_PENDING",
+      idempotencyKey: cleanIdempotencyKey,
+      message: "Payout broadcast is already queued or in progress.",
     });
   }
 
   try {
     const result = await enqueueNetworkTask(network, async () => {
-      await syncWalletWithFallback(network);
+      const ledgerEntry = getPayoutLedgerEntry(network, {
+        idempotencyKey: cleanIdempotencyKey,
+        orderId: cleanOrderId,
+      });
+      if (ledgerEntry?.status === "BROADCAST" && /^[a-f0-9]{64}$/i.test(String(ledgerEntry.txid || ""))) {
+        const prevTxid = String(ledgerEntry.txid).toLowerCase();
+        return {
+          success: true,
+          reconciled: true,
+          txid: prevTxid,
+          network,
+          explorerUrl: `${EXPLORER_BASES[network]}/${prevTxid}`,
+          amountZatoshis: payoutZats,
+          shielded: addrCheck.shielded,
+          status: "confirmed",
+        };
+      }
+
+      if (!walletCache[network].synced || Date.now() - walletCache[network].lastSyncedMs > 20_000) {
+        await syncWalletWithFallback(network);
+      }
       await readWalletStateIntoCache(network);
 
+      // Reconcile existing outgoing payout (shielded memo OR transparent/shielded recipient + amount within attempt window) BEFORE broadcasting again
+      const attemptStartedSec = ledgerEntry?.attemptStartedSec ?? null;
+      const existingOut = reconcileOutgoingPayoutInCache(network, {
+        recipient,
+        payoutZats,
+        memoArg,
+        attemptStartedSec,
+      });
+      if (existingOut && /^[a-f0-9]{64}$/i.test(String(existingOut.txid || ""))) {
+        const recTxid = String(existingOut.txid).toLowerCase();
+        upsertPayoutLedgerEntry(network, cleanIdempotencyKey, {
+          orderId: cleanOrderId,
+          toAddress: recipient,
+          amountZatoshis: payoutZats,
+          memo: memoArg,
+          status: "BROADCAST",
+          txid: recTxid,
+          attemptStartedSec: attemptStartedSec || Math.floor(Date.now() / 1000),
+        });
+        return {
+          success: true,
+          reconciled: true,
+          txid: recTxid,
+          network,
+          explorerUrl: `${EXPLORER_BASES[network]}/${recTxid}`,
+          amountZatoshis: payoutZats,
+          shielded: addrCheck.shielded,
+          confirmations: Number(existingOut.confirmations ?? 0),
+          status: existingOut.status || "confirmed",
+        };
+      }
+
+      const cfg = getNetworkConfig(network);
       const balances = walletCache[network].balances;
       const spendableTotal =
         balances.spendableShieldedZatoshis + balances.spendableTransparentZatoshis;
 
       if (balances.spendableShieldedZatoshis < payoutZats + ZIP317_FEE_ZATOSHIS) {
         if (spendableTotal >= payoutZats + ZIP317_FEE_ZATOSHIS) {
-          await execWalletCommand(network, ["shield", "all"], { waitsync: true });
+          const daemonShield = await runAdapterDaemonCommand(
+            network,
+            cfg,
+            { cmd: "quickshield", server: cfg.server },
+            COMMAND_TIMEOUT_MS
+          ).catch(() => null);
+          if (!daemonShield) {
+            await execWalletCommand(network, ["shield", "all"], { waitsync: true });
+          }
           await syncWalletWithFallback(network);
           await readWalletStateIntoCache(network);
         } else {
@@ -3687,41 +5817,95 @@ async function handleRelease(req, res) {
         }
       }
 
-      const recipient = toAddress.trim();
-      const memoArg =
-        addrCheck.shielded && typeof memo === "string" && memo.trim()
-          ? memo.trim().slice(0, 500)
-          : addrCheck.shielded && orderId
-            ? `TrustPay Escrow Payout (${orderId})`
-            : null;
+      const currentAttemptSec = Math.floor(Date.now() / 1000);
+      upsertPayoutLedgerEntry(network, cleanIdempotencyKey, {
+        orderId: cleanOrderId,
+        toAddress: recipient,
+        amountZatoshis: payoutZats,
+        memo: memoArg,
+        status: "PREPARED",
+        txid: null,
+        attemptStartedSec: currentAttemptSec,
+      });
 
-      let sendOut;
-      try {
-        const quickArgs = ["quicksend", recipient, String(payoutZats)];
-        if (memoArg) quickArgs.push(memoArg);
-        sendOut = await execWalletCommand(network, quickArgs);
-      } catch (quickErr) {
-        try {
-          const sendArgs = ["send", recipient, String(payoutZats)];
-          if (memoArg) sendArgs.push(memoArg);
-          const { baseArgs } = await ensureWalletInitialized(network);
-          const cmdLine = sendArgs.map((a) => (/[\s"\\]/.test(a) ? JSON.stringify(a) : a)).join(" ");
-          sendOut = await runZingoCli(baseArgs, {
-            stdinCommands: `${cmdLine}\nconfirm\nsave\nquit\n`,
-            network,
+      let txid = null;
+      const daemonSend = await runAdapterDaemonCommand(
+        network,
+        cfg,
+        { cmd: "quicksend", to: recipient, amount: payoutZats, memo: memoArg || undefined, server: cfg.server },
+        COMMAND_TIMEOUT_MS
+      ).catch((daemonErr) => {
+        if (adapterDaemonState[network]?.supported === true) {
+          upsertPayoutLedgerEntry(network, cleanIdempotencyKey, {
+            orderId: cleanOrderId,
+            toAddress: recipient,
+            amountZatoshis: payoutZats,
+            status: "FAILED",
+            error: sanitizeErrorMessage(daemonErr),
+            attemptStartedSec: currentAttemptSec,
           });
-        } catch {
-          throw quickErr;
+          throw daemonErr;
+        }
+        return null;
+      });
+
+      if (daemonSend?.txid && /^[a-f0-9]{64}$/i.test(String(daemonSend.txid))) {
+        txid = String(daemonSend.txid).toLowerCase();
+      } else {
+        let sendOut;
+        try {
+          const quickArgs = ["quicksend", recipient, String(payoutZats)];
+          if (memoArg) quickArgs.push(memoArg);
+          sendOut = await execWalletCommand(network, quickArgs);
+        } catch (quickErr) {
+          try {
+            const sendArgs = ["send", recipient, String(payoutZats)];
+            if (memoArg) sendArgs.push(memoArg);
+            const { baseArgs } = await ensureWalletInitialized(network);
+            const cmdLine = sendArgs.map((a) => (/[\s"\\]/.test(a) ? JSON.stringify(a) : a)).join(" ");
+            sendOut = await runZingoCli(baseArgs, {
+              stdinCommands: `${cmdLine}\nconfirm\nsave\nquit\n`,
+              network,
+            });
+          } catch (sendErr) {
+            upsertPayoutLedgerEntry(network, cleanIdempotencyKey, {
+              orderId: cleanOrderId,
+              toAddress: recipient,
+              amountZatoshis: payoutZats,
+              status: "FAILED",
+              error: sanitizeErrorMessage(sendErr || quickErr),
+              attemptStartedSec: currentAttemptSec,
+            });
+            throw quickErr;
+          }
+        }
+
+        const parsedSend = extractJsonPayload(sendOut.stdout);
+        txid = extractTxidFromOutput(sendOut.stdout, parsedSend);
+        if (!txid) {
+          upsertPayoutLedgerEntry(network, cleanIdempotencyKey, {
+            orderId: cleanOrderId,
+            toAddress: recipient,
+            amountZatoshis: payoutZats,
+            status: "FAILED",
+            error: "zingo-cli did not return a valid 64-hex txid",
+            attemptStartedSec: currentAttemptSec,
+          });
+          throw new Error(
+            `zingo-cli did not return a valid 64-hex txid. Output: ${sendOut.stdout.slice(0, 300)}`
+          );
         }
       }
 
-      const parsedSend = extractJsonPayload(sendOut.stdout);
-      const txid = extractTxidFromOutput(sendOut.stdout, parsedSend);
-      if (!txid) {
-        throw new Error(
-          `zingo-cli did not return a valid 64-hex txid. Output: ${sendOut.stdout.slice(0, 300)}`
-        );
-      }
+      upsertPayoutLedgerEntry(network, cleanIdempotencyKey, {
+        orderId: cleanOrderId,
+        toAddress: recipient,
+        amountZatoshis: payoutZats,
+        memo: memoArg,
+        status: "BROADCAST",
+        txid,
+        attemptStartedSec: currentAttemptSec,
+      });
 
       // Refresh cached balances after broadcast
       await readWalletStateIntoCache(network).catch(() => { });
@@ -3747,8 +5931,68 @@ async function handleRelease(req, res) {
   }
 }
 
+function handleReleaseStatus(req, res) {
+  const network = req.query.network === "mainnet" ? "mainnet" : "testnet";
+  const orderId = typeof req.query.orderId === "string" && req.query.orderId.trim() ? req.query.orderId.trim() : null;
+  const idempotencyKey =
+    typeof req.query.idempotencyKey === "string" && req.query.idempotencyKey.trim()
+      ? req.query.idempotencyKey.trim()
+      : null;
+
+  if (!orderId && !idempotencyKey) {
+    return res.status(400).json({ success: false, error: "orderId or idempotencyKey is required." });
+  }
+
+  const entry = getPayoutLedgerEntry(network, { idempotencyKey, orderId });
+  if (entry?.status === "BROADCAST" && /^[a-f0-9]{64}$/i.test(String(entry.txid || ""))) {
+    const prevTxid = String(entry.txid).toLowerCase();
+    return res.json({
+      success: true,
+      reconciled: true,
+      status: "BROADCAST",
+      txid: prevTxid,
+      explorerUrl: `${EXPLORER_BASES[network]}/${prevTxid}`,
+      network,
+    });
+  }
+
+  if (entry?.toAddress && entry?.amountZatoshis) {
+    const matched = reconcileOutgoingPayoutInCache(network, {
+      recipient: entry.toAddress,
+      payoutZats: Number(entry.amountZatoshis),
+      memoArg: entry.memo || null,
+      attemptStartedSec: entry.attemptStartedSec || null,
+    });
+    if (matched && /^[a-f0-9]{64}$/i.test(String(matched.txid || ""))) {
+      const recTxid = String(matched.txid).toLowerCase();
+      upsertPayoutLedgerEntry(network, entry.payoutKey, {
+        status: "BROADCAST",
+        txid: recTxid,
+      });
+      return res.json({
+        success: true,
+        reconciled: true,
+        status: "BROADCAST",
+        txid: recTxid,
+        explorerUrl: `${EXPLORER_BASES[network]}/${recTxid}`,
+        network,
+      });
+    }
+  }
+
+  return res.json({
+    success: true,
+    reconciled: false,
+    status: entry?.status || "NOT_FOUND",
+    error: entry?.error || null,
+    network,
+  });
+}
+
 app.post("/api/release", handleRelease);
 app.post("/release", checkBearerAuth, handleRelease);
+app.get("/api/release/status", handleReleaseStatus);
+app.get("/release/status", checkBearerAuth, handleReleaseStatus);
 
 function isMainModule() {
   if (!process.argv[1]) return false;
@@ -3760,7 +6004,7 @@ function isMainModule() {
 }
 
 if (isMainModule()) {
-  app.listen(PORT, "0.0.0.0", () => {
+  const server = app.listen(PORT, "0.0.0.0", () => {
     console.log(`[trustpay-shielded-relayer] listening on port ${PORT}`);
 
     if (!DATA_DIR_STATE.available) {
@@ -3782,6 +6026,18 @@ if (isMainModule()) {
       }
     }
   });
+
+  const gracefulShutdown = async (signalName) => {
+    console.log(`[trustpay-shielded-relayer] received ${signalName}; flushing daemons...`);
+    await Promise.all([
+      stopAdapterDaemon("testnet", true),
+      stopAdapterDaemon("mainnet", true),
+    ]).catch(() => { });
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 5_000).unref();
+  };
+  process.on("SIGTERM", () => void gracefulShutdown("SIGTERM"));
+  process.on("SIGINT", () => void gracefulShutdown("SIGINT"));
 }
 
 export {
@@ -3797,8 +6053,24 @@ export {
   syncWallet,
   syncAndRefreshCache,
   triggerBackgroundSync,
+  readAddressesAndBalance,
   readWalletStateIntoCache,
+  reconcileObserverEvents,
+  loadObserverCheckpoint,
+  loadPayoutLedger,
+  reconcileOutgoingPayoutInCache,
+  findMatchingDepositInCache,
+  resolveAdapterBin,
+  deriveOrderAddress,
+  verifyTxidDirect,
+  runAdapterDaemonCommand,
+  stopAdapterDaemon,
+  notifyPaymentWebhook,
   formatNetworkHealth,
+  parsePlainTextBalance,
+  parsePlainTextValueTransfers,
+  extractBalanceFromOutput,
+  isNotesPayload,
   evaluateSyncStatus,
   buildSyncProgressSummary,
   areScanRangesSatisfied,

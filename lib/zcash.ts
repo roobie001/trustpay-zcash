@@ -130,7 +130,7 @@ export function encodeMemoBase64Url(value: string): string {
   }
 }
 
-/** Builds a ZIP-321-compatible payment URI with a base64url encrypted-memo payload. */
+/** Builds a ZIP-321-compatible payment URI with strict RFC 3986 percent-encoding (%20, never '+') and base64url memo. */
 export function buildZcashPaymentUri({
   address,
   amountZec,
@@ -151,12 +151,16 @@ export function buildZcashPaymentUri({
       "Order memo exceeds Zcash's 512-byte encrypted memo limit.",
     );
   }
-  const params = new URLSearchParams({
-    amount: amountZec.toFixed(ZEC_DECIMALS),
-    memo: encodeMemoBase64Url(memoPayload),
-  });
-  if (label?.trim()) params.set("label", label.trim());
-  return `zcash:${address}?${params.toString()}`;
+  const encodedAmount = amountZec.toFixed(ZEC_DECIMALS);
+  const encodedMemo = encodeMemoBase64Url(memoPayload);
+  const queryParts = [`amount=${encodeURIComponent(encodedAmount)}`];
+  if (encodedMemo) {
+    queryParts.push(`memo=${encodeURIComponent(encodedMemo)}`);
+  }
+  if (label?.trim()) {
+    queryParts.push(`label=${encodeURIComponent(label.trim())}`);
+  }
+  return `zcash:${address.trim()}?${queryParts.join("&")}`;
 }
 
 export function orderMemoPayload(orderId: string, message?: string): string {
@@ -189,18 +193,4 @@ export function createEphemeralZcashWallet(): EphemeralZcashWallet {
     JSON.stringify(wallet),
   );
   return wallet;
-}
-
-/**
- * Deterministically derives a 4-digit Delivery Handover PIN from the order ID.
- * Stable across any device and session for the same order ID.
- */
-export function getHandoverPin(orderId: string): string {
-  if (!orderId) return "0000";
-  let hash = 0;
-  for (let i = 0; i < orderId.length; i++) {
-    hash = ((hash << 5) - hash + orderId.charCodeAt(i)) | 0;
-  }
-  const pin = Math.abs(hash % 9000) + 1000;
-  return String(pin);
 }

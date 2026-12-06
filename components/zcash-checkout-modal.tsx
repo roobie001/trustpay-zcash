@@ -87,11 +87,53 @@ export function ZcashCheckoutModal({
     onPaymentSubmittedRef.current = onPaymentSubmitted;
   }, [onPaymentSubmitted]);
 
-  // Live On-Chain Polling: poll /api/orders/[id]/verify-payment every 8 seconds continuously while open
+  // Live On-Chain SSE + Polling: listen for observer / manual TXID verification updates while open
   useEffect(() => {
     if (!open) return;
     let active = true;
     let inFlight = false;
+    let eventSource: EventSource | null = null;
+
+    if (typeof window !== "undefined" && "EventSource" in window) {
+      eventSource = new EventSource(`/api/orders/${encodeURIComponent(order.id)}/events`);
+      eventSource.onmessage = (ev) => {
+        if (!active) return;
+        try {
+          const snap = JSON.parse(ev.data) as {
+            status?: string;
+            paymentStatus?: string;
+            depositTxid?: string | null;
+            confirmations?: number;
+            requiredConfirmations?: number;
+            verifiedAmountZatoshis?: number;
+            expectedAmountZatoshis?: number;
+          };
+          if (
+            (snap.status === "HELD_IN_ESCROW" || snap.paymentStatus === "HELD_IN_ESCROW") &&
+            snap.depositTxid
+          ) {
+            setRelayerSyncing(false);
+            setSyncNotice(null);
+            onPaymentSubmittedRef.current(snap.depositTxid);
+          } else if (snap.paymentStatus === "PAYMENT_DETECTED" || snap.paymentStatus === "CONFIRMING") {
+            setRelayerSyncing(true);
+            const conf = snap.confirmations ?? 0;
+            const reqConf = snap.requiredConfirmations ?? 1;
+            setSyncNotice(
+              `Deposit detected on-chain (${conf}/${reqConf} confirmations)… waiting for final confirmation.`
+            );
+          } else if (snap.paymentStatus === "REORGED") {
+            setRelayerSyncing(true);
+            setSyncNotice("Chain reorganization detected; waiting for re-confirmation…");
+          } else if (snap.paymentStatus === "EXPIRED") {
+            setRelayerSyncing(false);
+            setVerifyError("Escrow payment window has expired.");
+          }
+        } catch {
+          // Ignore malformed keepalives
+        }
+      };
+    }
 
     async function pollVerification() {
       if (inFlight || !active) return;
@@ -103,10 +145,17 @@ export function ZcashCheckoutModal({
         });
         const data = (await res.json().catch(() => ({}))) as {
           verified?: boolean;
+          found?: boolean;
           txid?: string;
           status?: string;
+          paymentStatus?: string;
+          confirmations?: number;
+          requiredConfirmations?: number;
+          underpaid?: boolean;
+          remainingZatoshis?: number;
           syncing?: boolean;
           message?: string;
+          error?: string;
         };
         if (!active) return;
 
@@ -122,12 +171,20 @@ export function ZcashCheckoutModal({
           setSyncNotice(
             data.message || "Shielded relayer is syncing latest Zcash blocks, retrying automatically..."
           );
+        } else if (data.found) {
+          setRelayerSyncing(true);
+          setSyncNotice(
+            data.message ||
+              (data.underpaid
+                ? `Partial payment received; send remaining ${((data.remainingZatoshis ?? 0) / 1e8).toFixed(8)} ZEC.`
+                : `Deposit detected (${data.confirmations ?? 0}/${data.requiredConfirmations ?? 1} confirmations)…`)
+          );
         } else {
           setRelayerSyncing(false);
           setSyncNotice(null);
         }
       } catch {
-        // Continue polling every 8s on transient network errors
+        // Continue polling every 6s on transient network errors
       } finally {
         inFlight = false;
       }
@@ -136,10 +193,11 @@ export function ZcashCheckoutModal({
     void pollVerification();
     const interval = window.setInterval(() => {
       void pollVerification();
-    }, 8000);
+    }, 6000);
 
     return () => {
       active = false;
+      if (eventSource) eventSource.close();
       window.clearInterval(interval);
     };
   }, [open, order.id]);
@@ -212,6 +270,11 @@ export function ZcashCheckoutModal({
       const data = (await response.json().catch(() => ({}))) as {
         success?: boolean;
         verified?: boolean;
+        found?: boolean;
+        underpaid?: boolean;
+        remainingZatoshis?: number;
+        confirmations?: number;
+        requiredConfirmations?: number;
         syncing?: boolean;
         status?: string;
         txid?: string;
@@ -223,13 +286,27 @@ export function ZcashCheckoutModal({
         setRelayerSyncing(true);
         setSyncNotice(
           data.message ||
-            "Shielded relayer is syncing latest Zcash blocks, retrying automatically..."
+            data.error ||
+            (data.underpaid
+              ? `Partial payment detected; send remaining ${((data.remainingZatoshis ?? 0) / 1e8).toFixed(8)} ZEC to complete escrow.`
+              : data.found
+                ? `Deposit detected (${data.confirmations ?? 0}/${data.requiredConfirmations ?? 1} confirmations)… waiting for final confirmation.`
+                : "Shielded relayer is syncing latest Zcash blocks, retrying automatically...")
         );
         return;
       }
 
       if (!response.ok || !data.success || !data.txid) {
-        throw new Error(data.error || "Unable to verify transaction on-chain.");
+        const errMsg = data.error || "Unable to verify transaction on-chain.";
+        if (response.status === 400 && /not received|not detected|not found/i.test(errMsg)) {
+          setRelayerSyncing(true);
+          setSyncNotice(
+            "Transaction ID saved — monitoring Zcash mempool & blocks automatically..."
+          );
+          setVerifyError(errMsg);
+          return;
+        }
+        throw new Error(errMsg);
       }
 
       setRelayerSyncing(false);

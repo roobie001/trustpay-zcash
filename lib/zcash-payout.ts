@@ -28,6 +28,95 @@ export interface ExecuteVaultPayoutInput {
   recipientAddress: string;
   payoutAmountZec: number;
   vaultAddressOverride?: string | null;
+  idempotencyKey?: string;
+}
+
+export class PayoutPendingError extends Error {
+  readonly network: ZcashNetwork;
+  readonly orderId: string;
+  readonly idempotencyKey?: string;
+
+  constructor(
+    message: string,
+    opts: { network: ZcashNetwork; orderId: string; idempotencyKey?: string }
+  ) {
+    super(message);
+    this.name = "PayoutPendingError";
+    this.network = opts.network;
+    this.orderId = opts.orderId;
+    this.idempotencyKey = opts.idempotencyKey;
+  }
+}
+
+export interface RelayerReleaseStatusResult {
+  configured: boolean;
+  reconciled: boolean;
+  status: "BROADCAST" | "PREPARED" | "FAILED" | "NOT_FOUND" | "UNAVAILABLE";
+  txid?: string;
+  explorerUrl?: string;
+  shielded?: boolean;
+  error?: string;
+}
+
+export async function reconcileRelayerRelease(input: {
+  orderId: string;
+  network: ZcashNetwork;
+  idempotencyKey?: string | null;
+}): Promise<RelayerReleaseStatusResult> {
+  const relayer = getShieldedRelayerConfig();
+  if (!relayer.url || !relayer.token) {
+    return { configured: false, reconciled: false, status: "UNAVAILABLE" };
+  }
+
+  try {
+    const qs = new URLSearchParams({
+      network: input.network,
+      orderId: input.orderId,
+    });
+    if (input.idempotencyKey) {
+      qs.set("idempotencyKey", input.idempotencyKey);
+    }
+
+    const res = await fetch(`${relayer.url}/api/release/status?${qs.toString()}`, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${relayer.token}`,
+      },
+      cache: "no-store",
+      signal: AbortSignal.timeout(10_000),
+    });
+
+    if (!res.ok) {
+      return { configured: true, reconciled: false, status: "UNAVAILABLE" };
+    }
+
+    const data = (await res.json().catch(() => ({}))) as {
+      reconciled?: boolean;
+      status?: "BROADCAST" | "PREPARED" | "FAILED" | "NOT_FOUND";
+      txid?: string | null;
+      explorerUrl?: string | null;
+      shielded?: boolean;
+      error?: string | null;
+    };
+
+    const txid = typeof data.txid === "string" && data.txid.trim() ? data.txid.trim().toLowerCase() : undefined;
+    return {
+      configured: true,
+      reconciled: Boolean(data.reconciled),
+      status: data.status ?? (txid ? "BROADCAST" : "NOT_FOUND"),
+      txid,
+      explorerUrl: txid ? data.explorerUrl || buildExplorerTxUrl(txid, input.network) : undefined,
+      shielded: data.shielded,
+      error: data.error ?? undefined,
+    };
+  } catch (err) {
+    return {
+      configured: true,
+      reconciled: false,
+      status: "UNAVAILABLE",
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 }
 
 export interface ExecuteVaultPayoutResult {
@@ -176,32 +265,55 @@ export async function executeVaultPayout(
       );
     }
 
-    const res = await fetch(`${relayer.url}/api/release`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${relayer.token}`,
-      },
-      body: JSON.stringify({
-        network,
-        orderId,
-        toAddress: trimmedRecipient,
-        amountZatoshis: payoutZatoshis,
-        memo: isShieldedZcashAddress(trimmedRecipient)
-          ? `TrustPay Escrow Payout (${orderId})`
-          : undefined,
-      }),
-      cache: "no-store",
-      signal: AbortSignal.timeout(180_000),
-    });
+    let res: Response;
+    try {
+      res = await fetch(`${relayer.url}/api/release`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${relayer.token}`,
+        },
+        body: JSON.stringify({
+          network,
+          orderId,
+          idempotencyKey: input.idempotencyKey,
+          toAddress: trimmedRecipient,
+          amountZatoshis: payoutZatoshis,
+          memo: isShieldedZcashAddress(trimmedRecipient)
+            ? `TrustPay Escrow Payout (${orderId})`
+            : undefined,
+        }),
+        cache: "no-store",
+        signal: AbortSignal.timeout(45_000),
+      });
+    } catch (fetchErr) {
+      if (
+        fetchErr instanceof Error &&
+        (fetchErr.name === "TimeoutError" || fetchErr.name === "AbortError")
+      ) {
+        throw new PayoutPendingError(
+          "Shielded relayer payout is still processing past the request window; reconciliation will confirm when broadcast finishes.",
+          { network, orderId, idempotencyKey: input.idempotencyKey }
+        );
+      }
+      throw fetchErr;
+    }
 
     const data = (await res.json().catch(() => ({}))) as {
       success?: boolean;
+      pending?: boolean;
       txid?: string;
       explorerUrl?: string;
       shielded?: boolean;
       error?: string;
     };
+
+    if (res.status === 202 || (data.pending && !data.txid)) {
+      throw new PayoutPendingError(
+        data.error || "Shielded relayer payout is queued/proving and awaiting broadcast confirmation.",
+        { network, orderId, idempotencyKey: input.idempotencyKey }
+      );
+    }
 
     if (!res.ok || !data.success || !data.txid) {
       throw new Error(

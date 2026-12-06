@@ -20,7 +20,11 @@ import { formatZecEquivalents, getZecRates, type ZecRates } from "@/lib/format";
 import { DEFAULT_DIAL_CODE, toE164 } from "@/lib/phone";
 import { VAULT_NAME } from "@/lib/constants";
 import {
+  getSavedBuyerOrderPin,
+  getSavedBuyerOrderToken,
   getSavedBuyerProfile,
+  saveBuyerOrderPin,
+  saveBuyerOrderToken,
   saveBuyerProfile,
   saveRecentDeal,
 } from "@/lib/storage";
@@ -86,7 +90,65 @@ export function PayClient({ initialOrder }: PayClientProps) {
       )
       .subscribe();
 
-    // Fast fallback polling every 4 seconds
+    // Fast fallback polling every 5 seconds + SSE stream for live confirmation / reorg / expiry sync
+    let eventSource: EventSource | null = null;
+    if (typeof window !== "undefined" && "EventSource" in window) {
+      eventSource = new EventSource(`/api/orders/${encodeURIComponent(order.id)}/events`);
+      eventSource.onmessage = (ev) => {
+        if (!active) return;
+        try {
+          const snap = JSON.parse(ev.data) as {
+            status?: EscrowOrder["status"];
+            paymentStatus?: string;
+            depositTxid?: string | null;
+            releaseTxid?: string | null;
+            confirmations?: number;
+            verifiedAmountZatoshis?: number;
+            expectedAmountZatoshis?: number;
+            blockHeight?: number | null;
+            reorgCount?: number;
+          };
+          if (!snap.status) return;
+          setOrder((prev) => ({
+            ...prev,
+            status: snap.status!,
+            payment_status: snap.paymentStatus ?? prev.payment_status,
+            deposit_txid: snap.depositTxid ?? prev.deposit_txid,
+            fund_txid: snap.depositTxid ?? prev.fund_txid,
+            release_txid: snap.releaseTxid ?? prev.release_txid,
+            confirmations: snap.confirmations ?? prev.confirmations,
+            verified_amount_zatoshis: snap.verifiedAmountZatoshis ?? prev.verified_amount_zatoshis,
+            expected_amount_zatoshis: snap.expectedAmountZatoshis ?? prev.expected_amount_zatoshis,
+            block_height: snap.blockHeight ?? prev.block_height,
+            reorg_count: snap.reorgCount ?? prev.reorg_count,
+          }));
+          if (snap.paymentStatus === "REORGED") {
+            setTxid(null);
+            setAwaitingConfirmation(true);
+            setToastVerified(false);
+            setError("Deposit was affected by a blockchain reorganization; awaiting re-confirmation.");
+          } else if (snap.paymentStatus === "EXPIRED") {
+            setTxid(null);
+            setAwaitingConfirmation(false);
+            setToastVerified(false);
+            setError("Escrow payment window expired before payment confirmed.");
+          } else if (
+            snap.status === "HELD_IN_ESCROW" ||
+            snap.status === "DISPATCHED" ||
+            snap.status === "FUNDS_RELEASED"
+          ) {
+            setTxid(snap.depositTxid || "confirmed");
+            setCheckoutOpen(false);
+            setAwaitingConfirmation(false);
+            setToastVerified(true);
+            setError(null);
+          }
+        } catch {
+          // Ignore malformed keepalive events
+        }
+      };
+    }
+
     const interval = window.setInterval(async () => {
       try {
         const res = await fetch(`/api/orders/${encodeURIComponent(order.id)}/status?ts=${Date.now()}`, {
@@ -96,17 +158,41 @@ export function PayClient({ initialOrder }: PayClientProps) {
         if (!res.ok) return;
         const data = (await res.json()) as {
           status?: EscrowOrder["status"];
+          payment_status?: string;
           deposit_txid?: string | null;
           fund_txid?: string | null;
+          release_txid?: string | null;
+          confirmations?: number;
+          verified_amount_zatoshis?: number;
+          expected_amount_zatoshis?: number;
+          block_height?: number | null;
+          reorg_count?: number;
         };
         if (active && data.status) {
           setOrder((prev) => ({
             ...prev,
             status: data.status!,
+            payment_status: data.payment_status ?? prev.payment_status,
             deposit_txid: data.deposit_txid ?? prev.deposit_txid,
             fund_txid: data.fund_txid ?? prev.fund_txid,
+            release_txid: data.release_txid ?? prev.release_txid,
+            confirmations: data.confirmations ?? prev.confirmations,
+            verified_amount_zatoshis: data.verified_amount_zatoshis ?? prev.verified_amount_zatoshis,
+            expected_amount_zatoshis: data.expected_amount_zatoshis ?? prev.expected_amount_zatoshis,
+            block_height: data.block_height ?? prev.block_height,
+            reorg_count: data.reorg_count ?? prev.reorg_count,
           }));
-          if (
+          if (data.payment_status === "REORGED") {
+            setTxid(null);
+            setAwaitingConfirmation(true);
+            setToastVerified(false);
+            setError("Deposit was affected by a blockchain reorganization; awaiting re-confirmation.");
+          } else if (data.payment_status === "EXPIRED") {
+            setTxid(null);
+            setAwaitingConfirmation(false);
+            setToastVerified(false);
+            setError("Escrow payment window expired before payment confirmed.");
+          } else if (
             data.status === "HELD_IN_ESCROW" ||
             data.status === "DISPATCHED" ||
             data.status === "FUNDS_RELEASED"
@@ -115,15 +201,17 @@ export function PayClient({ initialOrder }: PayClientProps) {
             setCheckoutOpen(false);
             setAwaitingConfirmation(false);
             setToastVerified(true);
+            setError(null);
           }
         }
       } catch {
         // Realtime handles main updates
       }
-    }, 4000);
+    }, 5000);
 
     return () => {
       active = false;
+      if (eventSource) eventSource.close();
       void supabase.removeChannel(channel);
       window.clearInterval(interval);
     };
@@ -213,27 +301,44 @@ export function PayClient({ initialOrder }: PayClientProps) {
       });
     }
 
-    // Persist buyer details into order metadata (with doorstep & landmark if provided)
+    // Persist buyer details & capability lock strictly through authenticated backend endpoint
     try {
-      if (trimmedAddress || trimmedLandmark) {
-        await fetch(`/api/orders/${order.id}/meta`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            doorstep_address: trimmedAddress || undefined,
-            landmark: trimmedLandmark || undefined,
-          }),
-        });
-      }
-
-      await supabase
-        .from("escrow_orders")
-        .update({
+      const lockRes = await fetch(`/api/orders/${encodeURIComponent(order.id)}/buyer`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
           buyer_name: buyerName.trim(),
           buyer_phone: phone,
-          buyer_address: fullDeliveryAddress,
-        })
-        .eq("id", order.id);
+          doorstep_address: trimmedAddress || undefined,
+          landmark: trimmedLandmark || undefined,
+          buyerToken: getSavedBuyerOrderToken(order.id),
+        }),
+      });
+      const lockData = (await lockRes.json().catch(() => ({}))) as {
+        success?: boolean;
+        buyerToken?: string;
+        handoverPin?: string;
+        buyer_address?: string;
+        error?: string;
+      };
+      if (!lockRes.ok) {
+        setError(lockData.error ?? "Unable to lock buyer session for checkout.");
+        return;
+      }
+      if (lockData.buyerToken) {
+        saveBuyerOrderToken(order.id, lockData.buyerToken);
+      }
+      if (lockData.handoverPin) {
+        saveBuyerOrderPin(order.id, lockData.handoverPin);
+      } else {
+        void getSavedBuyerOrderPin(order.id);
+      }
+      setOrder((curr) => ({
+        ...curr,
+        buyer_name: buyerName.trim(),
+        buyer_phone: phone,
+        buyer_address: lockData.buyer_address ?? fullDeliveryAddress,
+      }));
 
       // Save into buyer's recent deals
       saveRecentDeal({
@@ -247,7 +352,9 @@ export function PayClient({ initialOrder }: PayClientProps) {
         vendor_address: order.vendor_address,
       });
     } catch (err) {
-      console.warn("Failed to update buyer metadata before checkout:", err);
+      console.warn("Failed to update buyer details before checkout:", err);
+      setError("Network error while preparing escrow checkout. Please retry.");
+      return;
     }
 
     setCheckoutOpen(true);

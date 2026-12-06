@@ -16,6 +16,8 @@ import {
 } from "lucide-react";
 import type { EscrowOrder } from "@/lib/supabase";
 import {
+  getSavedBuyerOrderToken,
+  getSavedSellerProfile,
   parseOrderMetadata,
   type DisputeMessage,
 } from "@/lib/storage";
@@ -30,6 +32,7 @@ interface DisputeDrawerProps {
   open: boolean;
   order: EscrowOrder;
   isSeller: boolean;
+  sellerKey?: string | null;
   onClose: () => void;
   onStatusUpdated: (newStatus: "DISPUTED") => void;
 }
@@ -45,6 +48,7 @@ export function DisputeDrawer({
   open,
   order,
   isSeller,
+  sellerKey,
   onClose,
   onStatusUpdated,
 }: DisputeDrawerProps) {
@@ -108,15 +112,24 @@ export function DisputeDrawer({
 
     setSubmittingDispute(true);
     try {
+      const buyerToken = getSavedBuyerOrderToken(order.id);
+      const sellerToken = sellerKey || getSavedSellerProfile()?.seller_secret_token || null;
       const response = await fetch(`/api/orders/${order.id}/status`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          ...(buyerToken ? { "x-buyer-token": buyerToken } : {}),
+          ...(sellerToken ? { "x-seller-token": sellerToken } : {}),
+        },
         body: JSON.stringify({
           status: "DISPUTED",
           dispute_category: selectedReason,
           message: initialStatement.trim() || `Dispute raised: ${selectedReason}`,
           photoUrl: photoPreview ?? undefined,
           sender: isSeller ? "seller" : "buyer",
+          buyerToken: buyerToken ?? undefined,
+          sellerToken: sellerToken ?? undefined,
+          key: sellerToken ?? undefined,
         }),
       });
 
@@ -151,11 +164,20 @@ export function DisputeDrawer({
     };
 
     try {
+      const buyerToken = getSavedBuyerOrderToken(order.id);
+      const sellerToken = sellerKey || getSavedSellerProfile()?.seller_secret_token || null;
       const res = await fetch(`/api/orders/${order.id}/meta`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          ...(buyerToken ? { "x-buyer-token": buyerToken } : {}),
+          ...(sellerToken ? { "x-seller-token": sellerToken } : {}),
+        },
         body: JSON.stringify({
           disputeMessage: disputeMsg,
+          buyerToken: buyerToken ?? undefined,
+          sellerToken: sellerToken ?? undefined,
+          key: sellerToken ?? undefined,
         }),
       });
 

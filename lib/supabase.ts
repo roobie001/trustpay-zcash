@@ -47,5 +47,15 @@ export type EscrowOrder = {
   funded_at?: string | null;
   confirmations?: number | null;
   status: "PENDING_PAYMENT" | "HELD_IN_ESCROW" | "DISPATCHED" | "FUNDS_RELEASED" | "DISPUTED";
+  payment_status?: string | null;
+  receiving_address?: string | null;
+  address_index?: number | null;
+  expected_amount_zatoshis?: number | null;
+  verified_amount_zatoshis?: number | null;
+  required_confirmations?: number | null;
+  payment_expires_at?: string | null;
+  block_height?: number | null;
+  reorg_count?: number | null;
+  last_payment_event_at?: string | null;
   created_at: string;
 };

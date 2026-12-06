@@ -27,7 +27,9 @@ ENV RUSTUP_TOOLCHAIN=stable
 # Pinned zingolabs/zingolib revision verified for Phase 1.5 sync status / stop / save lifecycle
 ARG ZINGOLIB_COMMIT=423a99a7f31ae5998e73db85406695bbb0502ed8
 
-# Compile zingo-cli (bin/cli -> zingolib-cli) deterministically from the pinned zingolib commit
+# Compile zingo-cli (bin/cli -> zingolib-cli) and structured trustpay-zingo-adapter deterministically from the pinned zingolib commit
+COPY adapter /tmp/trustpay-adapter
+
 RUN set -eux; \
   echo "Compiling pinned zingolabs/zingolib (${ZINGOLIB_COMMIT}) from source..."; \
   mkdir -p /tmp/zingolib; \
@@ -37,13 +39,22 @@ RUN set -eux; \
   git fetch --depth 1 origin "${ZINGOLIB_COMMIT}"; \
   git checkout --detach FETCH_HEAD; \
   rm -f rust-toolchain.toml; \
+  cp -r /tmp/trustpay-adapter /tmp/zingolib/trustpay-adapter; \
+  rm -rf /tmp/trustpay-adapter; \
+  sed -i 's|"bin/cli",|"bin/cli", "trustpay-adapter",|' Cargo.toml; \
+  cargo metadata --format-version 1 >/dev/null; \
+  grep -q 'name = "trustpay-zingo-adapter"' Cargo.lock; \
   cargo install --path bin/cli --locked --no-default-features --features nakednet-test-mode; \
+  cargo build --release --locked --package trustpay-zingo-adapter; \
+  cp /tmp/zingolib/target/release/trustpay-zingo-adapter /usr/local/bin/trustpay-zingo-adapter; \
+  chmod +x /usr/local/bin/trustpay-zingo-adapter; \
   built_bin="$(find /usr/local/cargo/bin -maxdepth 1 -type f \( -name 'zingo-cli' -o -name 'zingolib-cli' \) | head -n 1)"; \
   test -n "${built_bin}"; \
   cp "${built_bin}" /usr/local/bin/zingo-cli; \
   rm -rf /tmp/zingolib; \
   chmod +x /usr/local/bin/zingo-cli; \
-  /usr/local/bin/zingo-cli --version
+  /usr/local/bin/zingo-cli --version; \
+  /usr/local/bin/trustpay-zingo-adapter --help >/dev/null
 
 # =============================================================================
 # Stage 2: Minimal Node.js 20 HTTP Relayer Runtime
@@ -59,8 +70,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /usr/local/bin/zingo-cli /usr/local/bin/zingo-cli
+COPY --from=builder /usr/local/bin/trustpay-zingo-adapter /usr/local/bin/trustpay-zingo-adapter
 RUN ln -sf /usr/local/bin/zingo-cli /usr/local/bin/zingolib-cli \
-  && /usr/local/bin/zingo-cli --help >/dev/null
+  && /usr/local/bin/zingo-cli --help >/dev/null \
+  && /usr/local/bin/trustpay-zingo-adapter --help >/dev/null
 
 WORKDIR /app
 
@@ -75,6 +88,7 @@ RUN mkdir -p /data/zcash/testnet /data/zcash/mainnet && chmod -R 777 /data
 ENV NODE_ENV=production
 ENV PORT=7860
 ENV ZINGO_BIN=/usr/local/bin/zingo-cli
+ENV ZINGO_ADAPTER_BIN=/usr/local/bin/trustpay-zingo-adapter
 ENV ZCASH_DATA_DIR=/data/zcash
 
 EXPOSE 7860

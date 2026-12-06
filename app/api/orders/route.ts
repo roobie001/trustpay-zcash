@@ -1,43 +1,54 @@
-import { randomBytes } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
+import { randomBytes } from "crypto";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
-import { mergeOrderMetadata } from "@/lib/storage";
 import {
+  getShieldedRelayerConfig,
   resolveOrderNetwork,
   resolveVaultAddressForNetwork,
   validateZcashAddressForNetwork,
-  type ZcashNetwork,
 } from "@/lib/zcash-config";
+import { mergeOrderMetadata } from "@/lib/storage";
+import { computeOrderTotalZatoshis, parseZecToZatoshis } from "@/lib/zcash-amount";
+import {
+  createEscrowOrderTransactional,
+  generateCapabilityToken,
+  generateRandomHandoverPin,
+  getDefaultPaymentExpiresAt,
+  getDefaultRequiredConfirmations,
+} from "@/lib/escrow-store";
+import { deriveOrderAddressDetailed } from "@/lib/zcash-verifier";
 
 export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
 
 function hasZecPrecision(value: number): boolean {
-  return /^\d+(\.\d{1,8})?$/.test(String(value));
-}
-
-interface CreateOrderBody {
-  item_title?: string;
-  amount?: number;
-  delivery_fee?: number;
-  delivery_notes?: string;
-  network?: ZcashNetwork;
-  seller_id?: string;
-  seller_secret_token?: string;
-  seller_name?: string;
-  seller_phone?: string;
-  vendor_address?: string;
-  escrow_vault_address?: string;
+  try {
+    parseZecToZatoshis(value);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function POST(request: NextRequest) {
-  let body: CreateOrderBody;
+  let body: {
+    item_title?: unknown;
+    amount?: unknown;
+    delivery_fee?: unknown;
+    delivery_notes?: string;
+    network?: "testnet" | "mainnet";
+    seller_id?: string;
+    seller_secret_token?: string;
+    seller_name?: unknown;
+    seller_phone?: string;
+    vendor_address?: unknown;
+    escrow_vault_address?: string;
+    claim_buyer?: boolean;
+  };
   try {
     body = await request.json();
   } catch {
-    return NextResponse.json({ success: false, error: "Invalid JSON body." }, { status: 400 });
-  }
-  if (!body || typeof body !== "object") {
-    return NextResponse.json({ success: false, error: "Invalid JSON body." }, { status: 400 });
+    return NextResponse.json({ success: false, error: "Invalid request body." }, { status: 400 });
   }
 
   const {
@@ -57,12 +68,12 @@ export async function POST(request: NextRequest) {
   const network = resolveOrderNetwork({
     network: requestedNetwork,
     escrow_vault_address: requestedVaultAddress,
-    vendor_address,
+    vendor_address: typeof vendor_address === "string" ? vendor_address : undefined,
     delivery_notes,
   });
 
   const serverVault = await resolveVaultAddressForNetwork(network);
-  const escrow_vault_address =
+  const fallbackVaultAddress =
     serverVault ||
     (typeof requestedVaultAddress === "string" && requestedVaultAddress.trim()
       ? requestedVaultAddress.trim()
@@ -72,9 +83,9 @@ export async function POST(request: NextRequest) {
     typeof item_title !== "string" ||
     (seller_name !== undefined && typeof seller_name !== "string") ||
     (vendor_address !== undefined && typeof vendor_address !== "string") ||
-    typeof escrow_vault_address !== "string" ||
+    typeof fallbackVaultAddress !== "string" ||
     !item_title.trim() ||
-    !escrow_vault_address.trim()
+    !fallbackVaultAddress.trim()
   ) {
     return NextResponse.json(
       { success: false, error: "Missing required order fields." },
@@ -98,7 +109,7 @@ export async function POST(request: NextRequest) {
     typeof delivery_fee !== "number" ||
     !Number.isFinite(delivery_fee) ||
     delivery_fee < 0 ||
-    !hasZecPrecision(delivery_fee)
+    (delivery_fee > 0 && !hasZecPrecision(delivery_fee))
   ) {
     return NextResponse.json(
       { success: false, error: "delivery_fee must be a non-negative ZEC amount with at most 8 decimals." },
@@ -106,10 +117,12 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const vaultCheck = validateZcashAddressForNetwork(escrow_vault_address, network);
-  if (!vaultCheck.valid) {
+  const expectedAmountZatoshis = computeOrderTotalZatoshis(amount, delivery_fee);
+
+  const fallbackVaultCheck = validateZcashAddressForNetwork(fallbackVaultAddress, network);
+  if (!fallbackVaultCheck.valid) {
     return NextResponse.json(
-      { success: false, error: vaultCheck.error ?? "Invalid escrow_vault_address for network." },
+      { success: false, error: fallbackVaultCheck.error ?? "Invalid escrow_vault_address for network." },
       { status: 400 }
     );
   }
@@ -117,16 +130,26 @@ export async function POST(request: NextRequest) {
   try {
     const admin = getSupabaseAdmin();
     if (typeof seller_secret_token !== "string" || !/^[a-f0-9]{64}$/i.test(seller_secret_token)) {
-      return NextResponse.json({ success: false, error: "Save a seller profile before creating an order." }, { status: 400 });
+      return NextResponse.json(
+        { success: false, error: "Save a seller profile before creating an order." },
+        { status: 400 }
+      );
     }
-    const { data: seller } = await admin.from("sellers").select("id, store_name, payout_address")
-      .eq("seller_secret_token", seller_secret_token).maybeSingle();
+    const { data: seller } = await admin
+      .from("sellers")
+      .select("id, store_name, payout_address")
+      .eq("seller_secret_token", seller_secret_token)
+      .maybeSingle();
     if (!seller || (seller_id && seller.id !== seller_id)) {
-      return NextResponse.json({ success: false, error: "Seller profile not found. Sync the profile and try again." }, { status: 403 });
+      return NextResponse.json(
+        { success: false, error: "Seller profile not found. Sync the profile and try again." },
+        { status: 403 }
+      );
     }
-    const payoutAddress = typeof vendor_address === "string" && vendor_address.trim()
-      ? vendor_address.trim()
-      : seller.payout_address;
+    const payoutAddress =
+      typeof vendor_address === "string" && vendor_address.trim()
+        ? vendor_address.trim()
+        : seller.payout_address;
 
     const payoutCheck = validateZcashAddressForNetwork(payoutAddress, network);
     if (!payoutCheck.valid) {
@@ -136,52 +159,91 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    // Derive a unique per-order diversified Orchard Unified Address when relayer is configured or in production
+    const relayerCfg = getShieldedRelayerConfig();
+    const requirePerOrderAddress =
+      process.env.ZCASH_DEMO_MODE !== "true" &&
+      (process.env.ZCASH_REQUIRE_PER_ORDER_ADDRESS === "true" ||
+        process.env.NODE_ENV === "production" ||
+        Boolean(relayerCfg.url && relayerCfg.token));
+
+    const derivedAttempt = await deriveOrderAddressDetailed(network);
+    const derived = derivedAttempt.address;
+    const derivedValid =
+      derived?.address && validateZcashAddressForNetwork(derived.address, network).valid
+        ? derived
+        : null;
+
+    if (!derivedValid && requirePerOrderAddress) {
+      return NextResponse.json(
+        {
+          success: false,
+          error:
+            derivedAttempt.error ||
+            "Shielded relayer is busy or offline; could not derive a unique per-order Orchard address.",
+        },
+        { status: 503, headers: { "Retry-After": "5" } }
+      );
+    }
+
+    const receivingAddress = derivedValid ? derivedValid.address : fallbackVaultAddress.trim();
+    const addressIndex = derivedValid ? derivedValid.addressIndex : null;
+    const requiredConfirmations = getDefaultRequiredConfirmations();
+    const expiresAt = getDefaultPaymentExpiresAt();
+
     const encodedDeliveryNotes = mergeOrderMetadata(delivery_notes?.trim() || null, {
       network,
+      receiving_address: receivingAddress,
+      address_index: addressIndex,
+      expected_amount_zatoshis: expectedAmountZatoshis,
+      verified_amount_zatoshis: 0,
+      required_confirmations: requiredConfirmations,
+      payment_status: "AWAITING_PAYMENT",
+      payment_expires_at: expiresAt,
+      reorg_count: 0,
     });
-
-    const { data: order, error: insertError } = await admin
-      .from("escrow_orders")
-      .insert({
-        item_title: item_title.trim(),
-        amount,
-        delivery_fee,
-        seller_name: seller_name?.trim() || seller.store_name,
-        seller_phone: seller_phone.trim(),
-        delivery_notes: encodedDeliveryNotes,
-        seller_id: seller.id,
-        vendor_address: payoutAddress,
-        escrow_vault_address: escrow_vault_address.trim(),
-      })
-      .select("id")
-      .single();
-
-    if (insertError || !order) {
-      return NextResponse.json(
-        { success: false, error: insertError?.message ?? "Failed to create order." },
-        { status: 500 }
-      );
-    }
 
     const sellerDashboardKey = randomBytes(32).toString("hex");
-    const { error: secretError } = await admin.from("escrow_order_secrets").insert({
-      order_id: order.id,
-      seller_secret_key: sellerDashboardKey,
-    });
-    if (secretError) {
-      console.error("[orders] seller dashboard key creation failed:", secretError);
-      return NextResponse.json(
-        { success: false, error: "Order created, but the seller dashboard key could not be saved." },
-        { status: 500 }
-      );
-    }
+    const buyerToken = body.claim_buyer === true ? generateCapabilityToken() : null;
+    const handoverPin = body.claim_buyer === true ? generateRandomHandoverPin() : null;
+
+    const { orderId } = await createEscrowOrderTransactional(
+      {
+        itemTitle: item_title.trim(),
+        amount,
+        deliveryFee: delivery_fee,
+        sellerName: seller_name?.trim() || seller.store_name,
+        sellerPhone: seller_phone.trim(),
+        deliveryNotes: encodedDeliveryNotes,
+        sellerId: seller.id,
+        vendorAddress: payoutAddress,
+        receivingAddress,
+        addressIndex,
+        expectedAmountZatoshis,
+        requiredConfirmations,
+        expiresAt,
+        network,
+        sellerDashboardKey,
+        buyerToken,
+        handoverPin,
+        perOrderDerived: Boolean(derivedValid),
+      },
+      admin
+    );
 
     return NextResponse.json({
       success: true,
-      id: order.id,
+      id: orderId,
       sellerKey: sellerDashboardKey,
+      ...(buyerToken ? { buyerToken } : {}),
+      ...(handoverPin ? { handoverPin } : {}),
       network,
-      escrow_vault_address: escrow_vault_address.trim(),
+      escrow_vault_address: receivingAddress,
+      receiving_address: receivingAddress,
+      address_index: addressIndex,
+      expected_amount_zatoshis: expectedAmountZatoshis,
+      required_confirmations: requiredConfirmations,
+      payment_expires_at: expiresAt,
     });
   } catch (error) {
     console.error("[orders] server error:", error);

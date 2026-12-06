@@ -1,21 +1,34 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
 import { mergeOrderMetadata, parseOrderMetadata, type OrderMetadata, type DisputeMessage } from "@/lib/storage";
+import { authorizeOrderActor, recordEscrowAuditLog } from "@/lib/escrow-store";
+import type { EscrowOrder } from "@/lib/supabase";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 interface MetaRequestBody {
+  buyerToken?: string;
+  sellerToken?: string;
+  key?: string;
   patch?: Partial<OrderMetadata>;
   disputeMessage?: DisputeMessage;
-  payout_status?: "PROCESSING" | "SETTLED" | "FAILED";
-  settled_at?: string;
-  payout_error?: string;
   doorstep_address?: string;
   landmark?: string;
   rider_phone?: string;
   waybill_notes?: string;
 }
+
+const ALLOWED_META_PATCH_KEYS = new Set<keyof OrderMetadata>([
+  "notes",
+  "item_condition",
+  "item_description",
+  "doorstep_address",
+  "landmark",
+  "rider_phone",
+  "waybill_notes",
+  "dispute_category",
+]);
 
 export async function POST(
   request: NextRequest,
@@ -32,7 +45,7 @@ export async function POST(
   const admin = getSupabaseAdmin();
   const { data: order, error: readError } = await admin
     .from("escrow_orders")
-    .select("id, delivery_notes, buyer_address")
+    .select("*")
     .eq("id", id)
     .maybeSingle();
 
@@ -40,13 +53,46 @@ export async function POST(
     return NextResponse.json({ success: false, error: "Order not found." }, { status: 404 });
   }
 
+  const buyerToken = request.headers.get("x-buyer-token") ?? body.buyerToken ?? null;
+  const sellerToken = request.headers.get("x-seller-token") ?? body.sellerToken ?? body.key ?? null;
+
+  const auth = await authorizeOrderActor(
+    order as EscrowOrder,
+    { buyerToken, sellerToken },
+    admin
+  );
+
+  // Also check legacy per-order seller dashboard key
+  let hasLegacySellerKey = false;
+  if (!auth.authorized && body.key) {
+    const { data: sec } = await admin
+      .from("escrow_order_secrets")
+      .select("seller_secret_key")
+      .eq("order_id", id)
+      .maybeSingle();
+    if (sec?.seller_secret_key && sec.seller_secret_key === body.key.trim()) {
+      hasLegacySellerKey = true;
+    }
+  }
+
+  if (!auth.authorized && !hasLegacySellerKey) {
+    return NextResponse.json(
+      { success: false, error: "Buyer or seller capability token is required to update order metadata." },
+      { status: 403 }
+    );
+  }
+
   const { metadata } = parseOrderMetadata(order.delivery_notes);
+  const patch: Partial<OrderMetadata> = {};
 
-  const patch: Partial<OrderMetadata> = { ...(body.patch || {}) };
+  if (body.patch && typeof body.patch === "object") {
+    for (const [k, v] of Object.entries(body.patch)) {
+      if (ALLOWED_META_PATCH_KEYS.has(k as keyof OrderMetadata)) {
+        (patch as Record<string, unknown>)[k] = v;
+      }
+    }
+  }
 
-  if (body.payout_status) patch.payout_status = body.payout_status;
-  if (body.settled_at) patch.settled_at = body.settled_at;
-  if (body.payout_error !== undefined) patch.payout_error = body.payout_error;
   if (body.doorstep_address) patch.doorstep_address = body.doorstep_address;
   if (body.landmark) patch.landmark = body.landmark;
   if (body.rider_phone) patch.rider_phone = body.rider_phone;
@@ -54,7 +100,11 @@ export async function POST(
 
   if (body.disputeMessage) {
     const thread = Array.isArray(metadata.dispute_thread) ? [...metadata.dispute_thread] : [];
-    thread.push(body.disputeMessage);
+    const safeSender = auth.role === "seller" || hasLegacySellerKey ? "seller" : "buyer";
+    thread.push({
+      ...body.disputeMessage,
+      sender: safeSender,
+    });
     patch.dispute_thread = thread;
   }
 
@@ -64,7 +114,6 @@ export async function POST(
     delivery_notes: updatedDeliveryNotes,
   };
 
-  // If doorstep address is provided and buyer_address is empty or needs updating, update buyer_address safely too
   if (patch.doorstep_address) {
     const formattedAddress = patch.landmark
       ? `${patch.doorstep_address} (Near: ${patch.landmark})`
@@ -83,6 +132,15 @@ export async function POST(
     console.error("[meta] update failed:", updateError);
     return NextResponse.json({ success: false, error: "Failed to persist order metadata." }, { status: 500 });
   }
+
+  await recordEscrowAuditLog(
+    {
+      orderId: id,
+      actorType: auth.role === "seller" || hasLegacySellerKey ? "seller" : "buyer",
+      action: body.disputeMessage ? "dispute_message_posted" : "order_meta_updated",
+    },
+    admin
+  );
 
   const { metadata: finalMeta } = parseOrderMetadata(updatedDeliveryNotes);
   return NextResponse.json({ success: true, metadata: finalMeta });

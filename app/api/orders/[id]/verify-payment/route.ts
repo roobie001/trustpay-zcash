@@ -1,13 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getSupabaseAdmin } from "@/lib/supabase-admin";
-import { resolveOrderNetwork } from "@/lib/zcash-config";
-import {
-  findDepositUtxoForOrder,
-  isValidZcashTxid,
-  scanShieldedRelayerForOrder,
-  scanViewingKeyForOrder,
-  verifyOnChainTx,
-} from "@/lib/zcash-verifier";
+import { verifyOrderPayment } from "@/lib/payment-verifier";
+import { isValidZcashTxid } from "@/lib/zcash-verifier";
+
+function isDemoMode(): boolean {
+  return process.env.ZCASH_DEMO_MODE === "true";
+}
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -17,319 +14,131 @@ interface RouteContext {
   params: Promise<{ id: string }>;
 }
 
+/**
+ * GET /api/orders/[id]/verify-payment
+ * Authoritative automatic check: syncs relayer observer events & checks per-order
+ * diversified address / memo / transparent vault outputs.
+ */
 export async function GET(_request: NextRequest, { params }: RouteContext) {
   const { id } = await params;
   if (!id) {
     return NextResponse.json({ success: false, error: "Missing order ID." }, { status: 400 });
   }
 
-  const admin = getSupabaseAdmin();
-  const { data: order, error } = await admin
-    .from("escrow_orders")
-    .select(
-      "id, status, amount, delivery_fee, escrow_vault_address, vendor_address, delivery_notes, deposit_txid, fund_txid, funded_at, confirmations"
-    )
-    .eq("id", id)
-    .maybeSingle();
-
-  if (error || !order) {
+  const outcome = await verifyOrderPayment({ orderId: id });
+  if (outcome.error === "Escrow order not found.") {
     return NextResponse.json({ success: false, error: "Order not found." }, { status: 404 });
-  }
-
-  // If already confirmed in escrow or further
-  if (
-    order.status === "HELD_IN_ESCROW" ||
-    order.status === "DISPATCHED" ||
-    order.status === "FUNDS_RELEASED"
-  ) {
-    return NextResponse.json({
-      success: true,
-      verified: true,
-      status: order.status,
-      txid: order.deposit_txid || order.fund_txid,
-      confirmations: order.confirmations ?? 1,
-    });
-  }
-
-  const network = resolveOrderNetwork(order);
-  const totalAmount = Number(order.amount) + Number(order.delivery_fee || 0);
-
-  // 1. Check shielded viewing key indexer (if configured)
-  const scan = await scanViewingKeyForOrder(order.id, totalAmount, network);
-  if (scan.found && scan.txid) {
-    const now = new Date().toISOString();
-    const { error: updateError } = await admin
-      .from("escrow_orders")
-      .update({
-        status: "HELD_IN_ESCROW",
-        deposit_txid: scan.txid,
-        fund_txid: scan.txid,
-        funded_at: now,
-        paid_at: now,
-        confirmations: scan.confirmations ?? 1,
-      })
-      .eq("id", id)
-      .eq("status", "PENDING_PAYMENT");
-
-    if (!updateError) {
-      return NextResponse.json({
-        success: true,
-        verified: true,
-        status: "HELD_IN_ESCROW",
-        txid: scan.txid,
-        confirmations: scan.confirmations ?? 1,
-        network,
-      });
-    }
-  }
-
-  // 2. Check transparent UTXOs arriving at the Escrow Vault address (anti-replay protected)
-  const { data: claimedRows } = await admin
-    .from("escrow_orders")
-    .select("deposit_txid, fund_txid")
-    .or("deposit_txid.not.is.null,fund_txid.not.is.null")
-    .limit(500);
-
-  const claimedTxids = new Set<string>();
-  for (const row of claimedRows || []) {
-    if (row.deposit_txid) claimedTxids.add(String(row.deposit_txid).toLowerCase());
-    if (row.fund_txid) claimedTxids.add(String(row.fund_txid).toLowerCase());
-  }
-
-  // 2. Check Shielded Relayer (zingo-cli Orchard/Sapling incoming notes)
-  const shieldedMatch = await scanShieldedRelayerForOrder(
-    order.id,
-    totalAmount,
-    network,
-    claimedTxids
-  );
-
-  if (shieldedMatch.found && shieldedMatch.txid) {
-    const now = new Date().toISOString();
-    const { error: updateError } = await admin
-      .from("escrow_orders")
-      .update({
-        status: "HELD_IN_ESCROW",
-        deposit_txid: shieldedMatch.txid,
-        fund_txid: shieldedMatch.txid,
-        funded_at: now,
-        paid_at: now,
-        confirmations: shieldedMatch.confirmations ?? 1,
-      })
-      .eq("id", id)
-      .eq("status", "PENDING_PAYMENT");
-
-    if (!updateError) {
-      return NextResponse.json({
-        success: true,
-        verified: true,
-        status: "HELD_IN_ESCROW",
-        txid: shieldedMatch.txid,
-        confirmations: shieldedMatch.confirmations ?? 1,
-        network,
-      });
-    }
-  }
-
-  // 3. Check transparent UTXOs arriving at the Escrow Vault address (anti-replay protected)
-  const utxoMatch = await findDepositUtxoForOrder(
-    order.escrow_vault_address,
-    totalAmount,
-    network,
-    claimedTxids
-  );
-
-  if (utxoMatch.found && utxoMatch.txid) {
-    const now = new Date().toISOString();
-    const { error: updateError } = await admin
-      .from("escrow_orders")
-      .update({
-        status: "HELD_IN_ESCROW",
-        deposit_txid: utxoMatch.txid,
-        fund_txid: utxoMatch.txid,
-        funded_at: now,
-        paid_at: now,
-        confirmations: utxoMatch.confirmations ?? 1,
-      })
-      .eq("id", id)
-      .eq("status", "PENDING_PAYMENT");
-
-    if (!updateError) {
-      return NextResponse.json({
-        success: true,
-        verified: true,
-        status: "HELD_IN_ESCROW",
-        txid: utxoMatch.txid,
-        confirmations: utxoMatch.confirmations ?? 1,
-        network,
-      });
-    }
-  }
-
-  if (shieldedMatch.syncing) {
-    return NextResponse.json(
-      {
-        success: true,
-        verified: false,
-        status: "syncing",
-        syncing: true,
-        retryAfterMs: shieldedMatch.retryAfterMs ?? 5000,
-        message: "Shielded relayer is syncing latest Zcash blocks, retrying automatically...",
-        listening: true,
-        network,
-      },
-      { status: 202, headers: { "Cache-Control": "no-store, max-age=0" } }
-    );
   }
 
   return NextResponse.json(
     {
       success: true,
-      verified: false,
-      status: order.status,
-      listening: true,
-      network,
+      ...outcome,
+      receivedZatoshis: outcome.receivedAmountZatoshis,
+      expectedZatoshis: outcome.expectedAmountZatoshis,
     },
     { headers: { "Cache-Control": "no-store, max-age=0" } }
   );
 }
 
+/**
+ * POST /api/orders/[id]/verify-payment
+ * Authoritative verification for both manual 64-hex TXID submission and explicit scan trigger.
+ */
 export async function POST(request: NextRequest, { params }: RouteContext) {
   const { id } = await params;
   if (!id) {
     return NextResponse.json({ success: false, error: "Missing order ID." }, { status: 400 });
   }
 
-  const body = (await request.json().catch(() => null)) as { txid?: string } | null;
-  const rawTxid = body?.txid?.trim();
+  const body = (await request.json().catch(() => null)) as {
+    txid?: unknown;
+    demoConfirmed?: boolean;
+  } | null;
 
-  if (!rawTxid || !isValidZcashTxid(rawTxid)) {
+  const rawTxid = typeof body?.txid === "string" ? body.txid.trim().toLowerCase() : null;
+  if (rawTxid && !isValidZcashTxid(rawTxid)) {
     return NextResponse.json(
-      { success: false, error: "Please enter a valid 64-character hexadecimal Zcash transaction hash." },
+      {
+        success: false,
+        verified: false,
+        error: "Invalid transaction hash. Provide a 64-character hexadecimal Zcash TXID.",
+      },
       { status: 400 }
     );
   }
 
-  const txid = rawTxid.toLowerCase();
-  const admin = getSupabaseAdmin();
+  if (!rawTxid && !body?.demoConfirmed) {
+    const outcome = await verifyOrderPayment({ orderId: id });
+    if (outcome.error === "Escrow order not found.") {
+      return NextResponse.json({ success: false, error: "Order not found." }, { status: 404 });
+    }
+    return NextResponse.json(
+      {
+        success: outcome.verified || outcome.found || Boolean(outcome.syncing),
+        ...outcome,
+        receivedZatoshis: outcome.receivedAmountZatoshis,
+        expectedZatoshis: outcome.expectedAmountZatoshis,
+      },
+      {
+        status: outcome.verified ? 200 : outcome.syncing || outcome.found ? 202 : 400,
+        headers: { "Cache-Control": "no-store, max-age=0" },
+      }
+    );
+  }
 
-  // 1. Fetch current order
-  const { data: order, error: fetchError } = await admin
-    .from("escrow_orders")
-    .select(
-      "id, status, amount, delivery_fee, escrow_vault_address, vendor_address, delivery_notes, deposit_txid, fund_txid"
-    )
-    .eq("id", id)
-    .maybeSingle();
+  if (body?.demoConfirmed && !isDemoMode()) {
+    return NextResponse.json(
+      { success: false, error: "Demo payment confirmation is disabled in live mode." },
+      { status: 403 }
+    );
+  }
 
-  if (fetchError || !order) {
+  const outcome = await verifyOrderPayment({
+    orderId: id,
+    txid: rawTxid,
+    demoConfirmed: Boolean(body?.demoConfirmed),
+  });
+
+  if (outcome.error === "Escrow order not found.") {
     return NextResponse.json({ success: false, error: "Order not found." }, { status: 404 });
   }
 
-  // If already paid with this exact txid, return success idempotently
-  if (
-    order.status === "HELD_IN_ESCROW" ||
-    order.status === "DISPATCHED" ||
-    order.status === "FUNDS_RELEASED"
-  ) {
-    if (order.deposit_txid === txid || order.fund_txid === txid) {
-      return NextResponse.json({
-        success: true,
-        verified: true,
-        status: order.status,
-        txid,
-      });
-    }
-    return NextResponse.json(
-      { success: false, error: "This order is already funded with a different transaction hash." },
-      { status: 409 }
-    );
-  }
-
-  // 2. Anti-Replay Guard: check if this txid was already used by any other order
-  const { data: existingUsage } = await admin
-    .from("escrow_orders")
-    .select("id")
-    .or(`deposit_txid.eq.${txid},fund_txid.eq.${txid}`)
-    .neq("id", id)
-    .limit(1);
-
-  if (existingUsage && existingUsage.length > 0) {
-    return NextResponse.json(
-      {
-        success: false,
-        error: "This transaction hash has already been used for another escrow deposit (replay attack prevented).",
-      },
-      { status: 409 }
-    );
-  }
-
-  // 3. Network Detection & On-Chain Verification (tx existence + vault output + zatoshi amount)
-  const network = resolveOrderNetwork(order);
-  const totalAmount = Number(order.amount) + Number(order.delivery_fee || 0);
-  const verifyResult = await verifyOnChainTx(txid, network, {
-    orderId: order.id,
-    vaultAddress: order.escrow_vault_address,
-    expectedAmountZec: totalAmount,
-  });
-
-  if (!verifyResult.verified) {
-    if (verifyResult.syncing) {
+  if (!outcome.verified) {
+    if (outcome.syncing || outcome.found) {
       return NextResponse.json(
         {
           success: false,
-          verified: false,
-          status: "syncing",
-          syncing: true,
-          retryAfterMs: verifyResult.retryAfterMs ?? 5000,
-          message: "Shielded relayer is syncing latest Zcash blocks, retrying automatically...",
-          error: "Shielded relayer is syncing latest Zcash blocks, retrying automatically...",
+          ...outcome,
+          status: outcome.syncing ? "syncing" : outcome.paymentStatus,
+          receivedZatoshis: outcome.receivedAmountZatoshis,
+          expectedZatoshis: outcome.expectedAmountZatoshis,
         },
-        { status: 202 }
+        { status: 202, headers: { "Cache-Control": "no-store, max-age=0" } }
       );
     }
+
+    const isReplay = Boolean(outcome.error && /already (?:bound|claimed)/i.test(outcome.error));
+    const statusCode = outcome.expired ? 410 : isReplay ? 409 : 400;
 
     return NextResponse.json(
       {
         success: false,
-        error: verifyResult.error || "Unable to verify this transaction hash on the Zcash network.",
+        ...outcome,
+        receivedZatoshis: outcome.receivedAmountZatoshis,
+        expectedZatoshis: outcome.expectedAmountZatoshis,
       },
-      { status: 400 }
+      { status: statusCode, headers: { "Cache-Control": "no-store, max-age=0" } }
     );
   }
 
-  // 4. Atomically transition to HELD_IN_ESCROW
-  const now = new Date().toISOString();
-  const { data: updated, error: updateError } = await admin
-    .from("escrow_orders")
-    .update({
-      status: "HELD_IN_ESCROW",
-      deposit_txid: txid,
-      fund_txid: txid,
-      funded_at: now,
-      paid_at: now,
-      confirmations: verifyResult.confirmations ?? 0,
-    })
-    .eq("id", id)
-    .eq("status", "PENDING_PAYMENT")
-    .select("id, status, deposit_txid")
-    .maybeSingle();
-
-  if (updateError || !updated) {
-    console.error("[verify-payment] update error:", updateError);
-    return NextResponse.json(
-      { success: false, error: "Failed to record verified on-chain deposit in escrow." },
-      { status: 500 }
-    );
-  }
-
-  return NextResponse.json({
-    success: true,
-    verified: true,
-    status: "HELD_IN_ESCROW",
-    txid,
-    confirmations: verifyResult.confirmations ?? 0,
-    receivedZatoshis: verifyResult.receivedZatoshis,
-    network,
-  });
+  return NextResponse.json(
+    {
+      success: true,
+      ...outcome,
+      receivedZatoshis: outcome.receivedAmountZatoshis,
+      expectedZatoshis: outcome.expectedAmountZatoshis,
+    },
+    { headers: { "Cache-Control": "no-store, max-age=0" } }
+  );
 }

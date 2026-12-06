@@ -1,9 +1,22 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
-import { mergeOrderMetadata, parseOrderMetadata } from "@/lib/storage";
-import { getHandoverPin } from "@/lib/zcash";
-import { buildExplorerTxUrl, resolveOrderNetwork } from "@/lib/zcash-config";
-import { executeVaultPayout } from "@/lib/zcash-payout";
+import { buildExplorerTxUrl } from "@/lib/zcash-config";
+import {
+  executeVaultPayout,
+  PayoutPendingError,
+} from "@/lib/zcash-payout";
+import { reconcilePendingOrderRelease } from "@/lib/payment-verifier";
+import {
+  acquirePayoutReleaseLock,
+  getExpectedAmountZatoshisForOrder,
+  getHydratedOrder,
+  getPayoutReleaseRecord,
+  recordEscrowAuditLog,
+  transitionPayoutReleaseState,
+  verifyBuyerOrderToken,
+} from "@/lib/escrow-store";
+import { isPaymentSettledInEscrow } from "@/lib/escrow-state";
+import { formatZatoshisToZec } from "@/lib/zcash-amount";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -11,6 +24,8 @@ export const maxDuration = 60;
 
 interface ReleaseRequestBody {
   handoverPin?: string;
+  buyerToken?: string;
+  idempotencyKey?: string;
 }
 
 export async function POST(
@@ -20,25 +35,15 @@ export async function POST(
   try {
     const { id } = await params;
     const body = (await request.json().catch(() => null)) as ReleaseRequestBody | null;
-
     const admin = getSupabaseAdmin();
-    const { data: order, error } = await admin
-      .from("escrow_orders")
-      .select(
-        "id, status, vendor_address, escrow_vault_address, amount, delivery_fee, release_txid, delivery_notes"
-      )
-      .eq("id", id)
-      .maybeSingle();
 
-    if (error) {
-      console.error("[orders/release] order lookup failed:", error);
-      return NextResponse.json({ success: false, error: error.message }, { status: 500 });
-    }
-    if (!order) {
+    const hydrated = await getHydratedOrder(id, admin);
+    if (!hydrated) {
       return NextResponse.json({ success: false, error: "Order not found." }, { status: 404 });
     }
 
-    const network = resolveOrderNetwork(order);
+    const order = hydrated.order;
+    const network = hydrated.network;
 
     // 1. Dispute Guard
     if (order.status === "DISPUTED") {
@@ -48,18 +53,45 @@ export async function POST(
       );
     }
 
-    // 2. Idempotency Guard (prevent double-payouts)
-    if (order.status === "FUNDS_RELEASED" || order.release_txid) {
-      const existingTxid = order.release_txid ?? undefined;
-      const explorerUrl = existingTxid ? buildExplorerTxUrl(existingTxid, network) : undefined;
+    // 2. Idempotency Guard (settled in escrow_orders or payout_releases)
+    const existingRelease = await getPayoutReleaseRecord(id, admin);
+    const settledTxid = order.release_txid || existingRelease?.txid || null;
+    if (order.status === "FUNDS_RELEASED" || settledTxid) {
+      const explorerUrl = settledTxid ? buildExplorerTxUrl(settledTxid, network) : undefined;
       return NextResponse.json({
         success: true,
+        reconciled: true,
         status: "FUNDS_RELEASED",
-        txid: existingTxid,
-        payoutTxid: existingTxid,
+        paymentStatus: "RELEASED",
+        txid: settledTxid ?? undefined,
+        payoutTxid: settledTxid ?? undefined,
         explorerUrl,
         network,
       });
+    }
+
+    // 3. Escrow Deposit & Fulfillment Guards
+    if (hydrated.paymentStatus === "REORGED") {
+      return NextResponse.json(
+        {
+          success: false,
+          error: "Deposit was affected by a chain reorganization and is no longer confirmed in escrow.",
+        },
+        { status: 409 }
+      );
+    }
+
+    if (
+      !isPaymentSettledInEscrow(hydrated.paymentStatus) &&
+      order.status !== "DISPATCHED"
+    ) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: "Escrow deposit has not been verified on-chain.",
+        },
+        { status: 409 }
+      );
     }
 
     if (order.status !== "DISPATCHED") {
@@ -69,44 +101,136 @@ export async function POST(
       );
     }
 
-    // 3. Optional Handover PIN Guard
+    // 4. Strictly Read-Only Buyer Capability Token Authorization + Salted Handover PIN Verification
+    const providedBuyerToken =
+      request.headers.get("x-buyer-token") ?? body?.buyerToken ?? null;
+    const providedPin = typeof body?.handoverPin === "string" ? body.handoverPin.trim() : undefined;
+    const tokenCheck = await verifyBuyerOrderToken(id, providedBuyerToken, providedPin, admin);
+
+    if (!tokenCheck.claimed || !tokenCheck.authorized) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: !tokenCheck.claimed
+            ? "Buyer authorization has not been claimed for this order."
+            : "Valid buyer authorization token is required to confirm delivery and release escrow funds.",
+        },
+        { status: 403 }
+      );
+    }
+
     const requirePin = process.env.ZCASH_REQUIRE_HANDOVER_PIN === "true";
-    if (requirePin || body?.handoverPin !== undefined) {
-      const submittedPin = typeof body?.handoverPin === "string" ? body.handoverPin.trim() : "";
-      if (submittedPin !== getHandoverPin(order.id)) {
+    if ((requirePin || providedPin !== undefined) && !tokenCheck.pinVerified) {
+      return NextResponse.json(
+        { success: false, error: "Invalid 4-digit delivery handover PIN." },
+        { status: 403 }
+      );
+    }
+
+    // 5. Compute Exact Integer Payout Zatoshis & Reconcile Any In-Flight Broadcast Before Lock Acquisition
+    const payoutAmountZatoshis = getExpectedAmountZatoshisForOrder(order);
+    const payoutAmountZec = Number(formatZatoshisToZec(payoutAmountZatoshis));
+    const idempotencyKey =
+      typeof body?.idempotencyKey === "string" && body.idempotencyKey.trim()
+        ? body.idempotencyKey.trim()
+        : `release:${id}:${payoutAmountZatoshis}`;
+
+    if (
+      existingRelease &&
+      (existingRelease.status === "PREPARED" ||
+        existingRelease.status === "RELEASE_REQUESTED" ||
+        hydrated.paymentStatus === "RELEASE_PENDING")
+    ) {
+      const reconciled = await reconcilePendingOrderRelease(hydrated, admin);
+
+      if (reconciled.status === "BROADCAST" && reconciled.txid) {
+        return NextResponse.json({
+          success: true,
+          reconciled: true,
+          status: "FUNDS_RELEASED",
+          paymentStatus: "RELEASED",
+          txid: reconciled.txid,
+          payoutTxid: reconciled.txid,
+          explorerUrl: reconciled.explorerUrl,
+          network,
+          pool: reconciled.pool,
+          amountZatoshis: payoutAmountZatoshis,
+          settledAt: new Date().toISOString(),
+          delivery_notes: reconciled.hydrated.order.delivery_notes ?? order.delivery_notes,
+        });
+      }
+
+      if (reconciled.status === "PREPARED") {
         return NextResponse.json(
-          { success: false, error: "Invalid 4-digit delivery handover PIN." },
-          { status: 403 }
+          {
+            success: true,
+            pending: true,
+            status: "DISPATCHED",
+            paymentStatus: "RELEASE_PENDING",
+            network,
+            message: "A payout broadcast is already in progress on the relayer.",
+          },
+          { status: 202 }
         );
       }
     }
 
-    // 4. Concurrency Lock Guard (prevent duplicate simultaneous broadcasts)
-    const { metadata } = parseOrderMetadata(order.delivery_notes);
-    if (metadata.payout_lock_at) {
-      const lockAgeMs = Date.now() - new Date(metadata.payout_lock_at).getTime();
-      if (Number.isFinite(lockAgeMs) && lockAgeMs >= 0 && lockAgeMs < 30_000) {
+    const lock = await acquirePayoutReleaseLock(
+      {
+        orderId: id,
+        idempotencyKey,
+        network,
+        destinationAddress: order.vendor_address,
+        amountZatoshis: payoutAmountZatoshis,
+      },
+      admin
+    );
+
+    if (!lock.acquired) {
+      if (lock.existingTxid) {
+        return NextResponse.json({
+          success: true,
+          reconciled: true,
+          status: "FUNDS_RELEASED",
+          paymentStatus: "RELEASED",
+          txid: lock.existingTxid,
+          payoutTxid: lock.existingTxid,
+          explorerUrl: buildExplorerTxUrl(lock.existingTxid, network),
+          network,
+        });
+      }
+      if (lock.existingStatus === "PREPARED" || hydrated.paymentStatus === "RELEASE_PENDING") {
         return NextResponse.json(
-          { success: false, error: "A ZEC payout broadcast is already in progress for this order." },
-          { status: 409 }
+          {
+            success: true,
+            pending: true,
+            status: "DISPATCHED",
+            paymentStatus: "RELEASE_PENDING",
+            network,
+            message: lock.reason || "A ZEC payout broadcast is already in progress.",
+          },
+          { status: 202 }
         );
       }
+      return NextResponse.json(
+        {
+          success: false,
+          error: lock.reason || "A ZEC payout broadcast is already in progress for this order.",
+        },
+        { status: 409 }
+      );
     }
 
-    const lockNotes = mergeOrderMetadata(order.delivery_notes, {
-      payout_status: "PROCESSING",
-      payout_lock_at: new Date().toISOString(),
-      payout_error: undefined,
-    });
-    await admin
-      .from("escrow_orders")
-      .update({ delivery_notes: lockNotes })
-      .eq("id", id)
-      .eq("status", "DISPATCHED");
+    await transitionPayoutReleaseState(
+      {
+        orderId: id,
+        fromStatus: "RELEASE_REQUESTED",
+        toStatus: "PREPARED",
+      },
+      admin
+    );
 
-    const payoutAmountZec = Number(order.amount) + Number(order.delivery_fee || 0);
-
-    // 5. Build, Sign & Broadcast Real Zcash Vault Disbursement
+    // 6. Execute Vault Payout (with idempotencyKey + pre-broadcast outgoing transfer reconciliation)
     let payoutResult;
     try {
       payoutResult = await executeVaultPayout({
@@ -115,87 +239,86 @@ export async function POST(
         recipientAddress: order.vendor_address,
         payoutAmountZec,
         vaultAddressOverride: order.escrow_vault_address,
+        idempotencyKey,
       });
     } catch (payoutErr) {
+      if (payoutErr instanceof PayoutPendingError) {
+        await transitionPayoutReleaseState(
+          {
+            orderId: id,
+            fromStatus: "PREPARED",
+            toStatus: "PREPARED",
+            errorMessage: null,
+          },
+          admin
+        );
+        return NextResponse.json(
+          {
+            success: true,
+            pending: true,
+            status: "DISPATCHED",
+            paymentStatus: "RELEASE_PENDING",
+            network,
+            message: payoutErr.message,
+          },
+          { status: 202 }
+        );
+      }
+
       const message =
         payoutErr instanceof Error ? payoutErr.message : "Failed to broadcast ZEC payout transaction.";
       console.error("[orders/release] on-chain payout failed:", payoutErr);
 
-      const failedNotes = mergeOrderMetadata(order.delivery_notes, {
-        payout_status: "FAILED",
-        payout_error: message,
-        payout_lock_at: undefined,
-        network,
-      });
-      await admin
-        .from("escrow_orders")
-        .update({ delivery_notes: failedNotes })
-        .eq("id", id)
-        .eq("status", "DISPATCHED");
+      await transitionPayoutReleaseState(
+        {
+          orderId: id,
+          fromStatus: "PREPARED",
+          toStatus: "RELEASE_FAILED",
+          errorMessage: message,
+        },
+        admin
+      );
 
       return NextResponse.json(
-        { success: false, error: message, network },
+        { success: false, status: "RELEASE_FAILED", error: message, network },
         { status: 502 }
       );
     }
 
-    // 6. Persist Settled State & Explorer Receipt
-    const nowIso = new Date().toISOString();
-    const settledNotes = mergeOrderMetadata(order.delivery_notes, {
-      payout_status: "SETTLED",
-      settled_at: nowIso,
-      payout_error: undefined,
-      payout_lock_at: undefined,
-      payout_txid: payoutResult.txid,
-      payout_explorer_url: payoutResult.explorerUrl,
-      payout_pool: payoutResult.pool,
-      network,
-    });
-
-    const { data: releasedOrder, error: updateError } = await admin
-      .from("escrow_orders")
-      .update({
-        status: "FUNDS_RELEASED",
-        release_txid: payoutResult.txid,
-        delivery_notes: settledNotes,
-      })
-      .eq("id", id)
-      .eq("status", "DISPATCHED")
-      .select("id, status, release_txid, delivery_notes")
-      .maybeSingle();
-
-    if (updateError) {
-      console.error("[orders/release] payout DB update failed after broadcast:", {
+    // 7. Record Broadcast & Settled State
+    await transitionPayoutReleaseState(
+      {
         orderId: id,
+        fromStatus: "PREPARED",
+        toStatus: "CONFIRMED",
         txid: payoutResult.txid,
-        error: updateError,
-      });
-      return NextResponse.json(
-        {
-          success: false,
-          error: `ZEC payout was broadcast (${payoutResult.txid}), but database update failed: ${updateError.message}`,
-          txid: payoutResult.txid,
-          explorerUrl: payoutResult.explorerUrl,
-        },
-        { status: 500 }
-      );
-    }
+        pool: payoutResult.pool,
+        explorerUrl: payoutResult.explorerUrl,
+      },
+      admin
+    );
 
-    if (!releasedOrder) {
-      return NextResponse.json(
-        {
-          success: false,
-          error: "Order state changed before the payout receipt could be recorded.",
+    await recordEscrowAuditLog(
+      {
+        orderId: id,
+        actorType: "buyer",
+        action: "escrow_released",
+        fromStatus: order.status,
+        toStatus: "FUNDS_RELEASED",
+        details: {
           txid: payoutResult.txid,
-          explorerUrl: payoutResult.explorerUrl,
+          amountZatoshis: payoutAmountZatoshis,
+          pool: payoutResult.pool,
         },
-        { status: 409 }
-      );
-    }
+      },
+      admin
+    );
 
+    const refreshed = await getHydratedOrder(id, admin);
     return NextResponse.json({
       success: true,
       status: "FUNDS_RELEASED",
+      paymentStatus: "RELEASED",
       txid: payoutResult.txid,
       payoutTxid: payoutResult.txid,
       explorerUrl: payoutResult.explorerUrl,
@@ -203,8 +326,9 @@ export async function POST(
       pool: payoutResult.pool,
       feeZatoshis: payoutResult.feeZatoshis,
       changeZatoshis: payoutResult.changeZatoshis,
-      settledAt: nowIso,
-      delivery_notes: releasedOrder.delivery_notes,
+      amountZatoshis: payoutAmountZatoshis,
+      settledAt: new Date().toISOString(),
+      delivery_notes: refreshed?.order.delivery_notes ?? order.delivery_notes,
     });
   } catch (error) {
     console.error("[orders/release] unexpected error:", error);

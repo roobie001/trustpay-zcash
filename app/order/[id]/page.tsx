@@ -29,13 +29,14 @@ import { supabase, type EscrowOrder } from "@/lib/supabase";
 import {
   explorerTxUrl,
   formatZec,
-  getHandoverPin,
   isTestnetZcashAddress,
   shortZcashAddress,
 } from "@/lib/zcash";
 import { formatZecEquivalents, getZecRates, type ZecRates } from "@/lib/format";
 import {
   getRecentDeals,
+  getSavedBuyerOrderPin,
+  getSavedBuyerOrderToken,
   parseOrderMetadata,
   updateDealStatus,
 } from "@/lib/storage";
@@ -186,9 +187,53 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
     };
   }, [id, urlKey]);
 
-  // Status polling fallback for fast synchronization
+  // SSE live updates + Status polling fallback for fast synchronization
   useEffect(() => {
     let active = true;
+    let eventSource: EventSource | null = null;
+    if (typeof window !== "undefined" && "EventSource" in window) {
+      eventSource = new EventSource(`/api/orders/${encodeURIComponent(id)}/events`);
+      eventSource.onmessage = (ev) => {
+        if (!active) return;
+        try {
+          const snap = JSON.parse(ev.data) as {
+            status?: EscrowOrder["status"];
+            paymentStatus?: string;
+            depositTxid?: string | null;
+            releaseTxid?: string | null;
+            confirmations?: number;
+            verifiedAmountZatoshis?: number;
+            expectedAmountZatoshis?: number;
+            blockHeight?: number | null;
+            reorgCount?: number;
+          };
+          if (!snap.status) return;
+          setOrder((current) =>
+            current
+              ? {
+                  ...current,
+                  status: snap.status!,
+                  payment_status: snap.paymentStatus ?? current.payment_status,
+                  deposit_txid: snap.depositTxid ?? current.deposit_txid,
+                  fund_txid: snap.depositTxid ?? current.fund_txid,
+                  release_txid: snap.releaseTxid ?? current.release_txid,
+                  confirmations: snap.confirmations ?? current.confirmations,
+                  verified_amount_zatoshis:
+                    snap.verifiedAmountZatoshis ?? current.verified_amount_zatoshis,
+                  expected_amount_zatoshis:
+                    snap.expectedAmountZatoshis ?? current.expected_amount_zatoshis,
+                  block_height: snap.blockHeight ?? current.block_height,
+                  reorg_count: snap.reorgCount ?? current.reorg_count,
+                }
+              : current
+          );
+          updateDealStatus(id, snap.status, snap.releaseTxid ?? undefined);
+        } catch {
+          // Ignore malformed keepalive events
+        }
+      };
+    }
+
     async function refreshStatus() {
       try {
         const response = await fetch(`/api/orders/${encodeURIComponent(id)}/status?ts=${Date.now()}`, {
@@ -198,9 +243,15 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
         if (!response.ok) return;
         const data = (await response.json()) as {
           status?: EscrowOrder["status"];
+          payment_status?: string;
           deposit_txid?: string | null;
           fund_txid?: string | null;
           release_txid?: string | null;
+          confirmations?: number;
+          verified_amount_zatoshis?: number;
+          expected_amount_zatoshis?: number;
+          block_height?: number | null;
+          reorg_count?: number;
           delivery_notes?: string | null;
         };
         if (active && data.status) {
@@ -209,9 +260,17 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
               ? {
                 ...current,
                 status: data.status!,
+                payment_status: data.payment_status ?? current.payment_status,
                 deposit_txid: data.deposit_txid ?? current.deposit_txid,
                 fund_txid: data.fund_txid ?? current.fund_txid,
                 release_txid: data.release_txid ?? current.release_txid,
+                confirmations: data.confirmations ?? current.confirmations,
+                verified_amount_zatoshis:
+                  data.verified_amount_zatoshis ?? current.verified_amount_zatoshis,
+                expected_amount_zatoshis:
+                  data.expected_amount_zatoshis ?? current.expected_amount_zatoshis,
+                block_height: data.block_height ?? current.block_height,
+                reorg_count: data.reorg_count ?? current.reorg_count,
                 delivery_notes: data.delivery_notes ?? current.delivery_notes,
               }
               : current
@@ -225,6 +284,7 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
     const interval = window.setInterval(() => void refreshStatus(), 4000);
     return () => {
       active = false;
+      if (eventSource) eventSource.close();
       window.clearInterval(interval);
     };
   }, [id]);
@@ -347,20 +407,42 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
     setBusy(true);
     setError(null);
     try {
+      const buyerToken = getSavedBuyerOrderToken(id);
+      const handoverPin = getSavedBuyerOrderPin(id);
       const response = await fetch(`/api/orders/${id}/release`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({}),
+        headers: {
+          "content-type": "application/json",
+          ...(buyerToken ? { "x-buyer-token": buyerToken } : {}),
+        },
+        body: JSON.stringify({
+          buyerToken: buyerToken ?? undefined,
+          handoverPin: handoverPin ?? undefined,
+        }),
       });
       const data = (await response.json()) as {
         success?: boolean;
+        pending?: boolean;
         status?: string;
+        paymentStatus?: string;
         payoutTxid?: string;
         txid?: string;
         explorerUrl?: string;
         delivery_notes?: string;
         error?: string;
       };
+
+      if (response.status === 202 || data.pending) {
+        setOrder((current) =>
+          current
+            ? {
+                ...current,
+                payment_status: data.paymentStatus ?? "RELEASE_PENDING",
+              }
+            : current
+        );
+        return;
+      }
 
       if (!response.ok || !data.success) {
         throw new Error(data.error ?? `Release failed with status ${response.status}.`);
@@ -501,8 +583,8 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
   const isHeld = order.status === "HELD_IN_ESCROW";
   const isPending = order.status === "PENDING_PAYMENT";
 
-  // Deterministic 4-Digit Handover PIN for Buyer View
-  const handoverPin = getHandoverPin(order.id);
+  // Buyer-only server-generated 4-digit handover PIN saved at checkout
+  const handoverPin = getSavedBuyerOrderPin(order.id) ?? "••••";
   const pinDigits = handoverPin.split("");
 
   // Strict role separation: Only authorized sellers (with verified key) have seller view
@@ -966,19 +1048,6 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
           {released && (
             <SellerSettlementCard
               order={order}
-              onSettlementUpdated={(newStat) => {
-                setOrder((prev) =>
-                  prev
-                    ? {
-                      ...prev,
-                      delivery_notes: JSON.stringify({
-                        ...parseOrderMetadata(prev.delivery_notes).metadata,
-                        payout_status: newStat,
-                      }),
-                    }
-                    : prev
-                );
-              }}
               onRetryPayout={releaseFunds}
             />
           )}
@@ -1339,6 +1408,7 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
         open={disputeDrawerOpen}
         order={order}
         isSeller={isSeller}
+        sellerKey={activeSellerKey}
         onClose={() => setDisputeDrawerOpen(false)}
         onStatusUpdated={(newStatus) => {
           setOrder((prev) => (prev ? { ...prev, status: newStatus } : prev));

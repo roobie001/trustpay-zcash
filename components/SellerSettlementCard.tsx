@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import {
   AlertCircle,
   Check,
@@ -28,13 +28,11 @@ import { cardClass, primaryButtonClass } from "@/lib/ui";
 
 interface SellerSettlementCardProps {
   order: EscrowOrder;
-  onSettlementUpdated?: (newStatus: PayoutStatus) => void;
   onRetryPayout?: () => Promise<void>;
 }
 
 export function SellerSettlementCard({
   order,
-  onSettlementUpdated,
   onRetryPayout,
 }: SellerSettlementCardProps) {
   const { metadata } = parseOrderMetadata(order.delivery_notes);
@@ -44,7 +42,6 @@ export function SellerSettlementCard({
 
   const [copiedTxid, setCopiedTxid] = useState(false);
   const [copiedAddress, setCopiedAddress] = useState(false);
-  const [updating, setUpdating] = useState(false);
   const [retrying, setRetrying] = useState(false);
 
   const totalPayout = Number(order.amount) + Number(order.delivery_fee);
@@ -61,29 +58,6 @@ export function SellerSettlementCard({
     (metadata.payout_pool !== "transparent" &&
       /^(?:u1|utest1|zs1|ztestsapling1)/i.test(order.vendor_address || ""));
 
-  const [testnetSecondsLeft, setTestnetSecondsLeft] = useState<number | null>(() =>
-    isTestnet && payoutStatus === "PROCESSING" ? 15 : null
-  );
-
-  // Auto-settling countdown timer for Testnet mode
-  useEffect(() => {
-    if (payoutStatus !== "PROCESSING" || !isTestnet) return;
-
-    const interval = window.setInterval(() => {
-      setTestnetSecondsLeft((prev) => {
-        if (prev === null || prev <= 1) {
-          window.clearInterval(interval);
-          void handleConfirmReceipt();
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-
-    return () => window.clearInterval(interval);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [payoutStatus, isTestnet, order.id]);
-
   async function copyValue(val: string, type: "txid" | "addr") {
     await navigator.clipboard.writeText(val);
     if (type === "txid") {
@@ -92,29 +66,6 @@ export function SellerSettlementCard({
     } else {
       setCopiedAddress(true);
       setTimeout(() => setCopiedAddress(false), 2000);
-    }
-  }
-
-  async function handleConfirmReceipt() {
-    if (updating) return;
-    setUpdating(true);
-    try {
-      const now = new Date().toISOString();
-      const res = await fetch(`/api/orders/${order.id}/meta`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          payout_status: "SETTLED",
-          settled_at: now,
-        }),
-      });
-      if (res.ok) {
-        onSettlementUpdated?.("SETTLED");
-      }
-    } catch (err) {
-      console.error("Failed to mark settled:", err);
-    } finally {
-      setUpdating(false);
     }
   }
 
@@ -168,19 +119,10 @@ export function SellerSettlementCard({
         <div className="space-y-4 text-xs">
           <div className="rounded-xl border border-amber-500/20 bg-amber-500/10 p-4 text-amber-200">
             <p className="leading-relaxed text-xs">
-              <span className="font-semibold text-amber-300">Zcash Block Confirmation Note:</span> Zcash
-              blocks confirm in ~75 seconds. Once the incoming transaction appears in your wallet, confirm
-              receipt below to settle your ledger.
+              <span className="font-semibold text-amber-300">Zcash Block Confirmation Note:</span>{" "}
+              Settlement status reflects the verified Zcash broadcast and escrow ledger state.
+              Payout status updates automatically once confirmed.
             </p>
-            {isTestnet && testnetSecondsLeft !== null && testnetSecondsLeft > 0 && (
-              <div className="mt-3 flex items-center justify-between rounded-lg border border-amber-500/30 bg-black/30 px-3.5 py-2 font-mono text-xs">
-                <span className="flex items-center gap-1.5 text-amber-300">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  Auto-confirming on TAZ Testnet...
-                </span>
-                <span className="font-bold tabular-nums text-amber-400">{testnetSecondsLeft}s</span>
-              </div>
-            )}
           </div>
 
           <div className="grid gap-3 sm:grid-cols-2">
@@ -240,21 +182,6 @@ export function SellerSettlementCard({
               {txid || "Pending on-chain broadcast"}
             </p>
           </div>
-
-          {/* Action Button */}
-          <button
-            type="button"
-            onClick={() => void handleConfirmReceipt()}
-            disabled={updating}
-            className={`${primaryButtonClass} w-full`}
-          >
-            {updating ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : (
-              <CheckCircle2 className="h-4 w-4" />
-            )}
-            Confirm Wallet Receipt (Mark Settled)
-          </button>
         </div>
       )}
 

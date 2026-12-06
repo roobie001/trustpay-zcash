@@ -59,15 +59,68 @@ export interface OrderMetadata {
   payout_explorer_url?: string;
   payout_pool?: "shielded" | "transparent";
   payout_lock_at?: string;
+  payout_release_status?: string;
+  payout_idempotency_key?: string;
   dispatched_at?: string;
+  payment_status?: string;
+  receiving_address?: string;
+  address_index?: number | null;
+  expected_amount_zatoshis?: number;
+  verified_amount_zatoshis?: number;
+  required_confirmations?: number;
+  payment_expires_at?: string;
+  block_height?: number | null;
+  reorg_count?: number;
+  last_payment_error?: string;
+  last_payment_event_at?: string;
+  submitted_txid?: string;
+  submitted_txid_at?: string;
 }
 
 const SELLER_PROFILE_KEY = "trustpay:seller-profile";
 const SELLER_TOKEN_KEY = "trustpay:seller-token";
 const BUYER_PROFILE_KEY = "trustpay:buyer-profile";
+const BUYER_ORDER_TOKEN_PREFIX = "trustpay:buyer-token:";
+const BUYER_ORDER_PIN_PREFIX = "trustpay:buyer-pin:";
 const NETWORK_KEY = "trustpay:zcash-network";
 const RECENT_DEALS_KEY = "trustpay:recent-deals";
 const ORDER_META_PREFIX = "trustpay:order-meta:";
+
+export function getSavedBuyerOrderToken(orderId: string): string | null {
+  if (typeof window === "undefined" || !orderId) return null;
+  try {
+    return window.localStorage.getItem(`${BUYER_ORDER_TOKEN_PREFIX}${orderId}`) || null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveBuyerOrderToken(orderId: string, token: string): void {
+  if (typeof window === "undefined" || !orderId || !token) return;
+  try {
+    window.localStorage.setItem(`${BUYER_ORDER_TOKEN_PREFIX}${orderId}`, token);
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function getSavedBuyerOrderPin(orderId: string): string | null {
+  if (typeof window === "undefined" || !orderId) return null;
+  try {
+    return window.localStorage.getItem(`${BUYER_ORDER_PIN_PREFIX}${orderId}`) || null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveBuyerOrderPin(orderId: string, pin: string): void {
+  if (typeof window === "undefined" || !orderId || !pin) return;
+  try {
+    window.localStorage.setItem(`${BUYER_ORDER_PIN_PREFIX}${orderId}`, pin);
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 /* ==========================================================================
    Seller Profile

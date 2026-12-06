@@ -4,7 +4,6 @@ import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
   ArrowRight,
-  Check,
   CheckCircle2,
   Clock,
   ExternalLink,
@@ -44,7 +43,6 @@ export function SellerDashboard({ open, onClose, initialLookup }: SellerDashboar
   const [orders, setOrders] = useState<EscrowOrder[]>([]);
   const [loading, setLoading] = useState(false);
   const [rates, setRates] = useState<ZecRates | null>(null);
-  const [updatingId, setUpdatingId] = useState<string | null>(null);
 
   useEffect(() => {
     void getZecRates().then(setRates);
@@ -55,6 +53,10 @@ export function SellerDashboard({ open, onClose, initialLookup }: SellerDashboar
 
     void fetchSellerOrders(lookupValue);
 
+    const interval = setInterval(() => {
+      void fetchSellerOrders(lookupValue, { silent: true });
+    }, 12_000);
+
     // Subscribe to live escrow_orders table changes so the seller ledger and summary cards update in real time
     const channel = supabase
       .channel("seller_dashboard_orders")
@@ -62,23 +64,51 @@ export function SellerDashboard({ open, onClose, initialLookup }: SellerDashboar
         "postgres_changes",
         { event: "*", schema: "public", table: "escrow_orders" },
         () => {
-          void fetchSellerOrders(lookupValue);
+          void fetchSellerOrders(lookupValue, { silent: true });
         }
       )
       .subscribe();
 
     return () => {
+      clearInterval(interval);
       void supabase.removeChannel(channel);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, lookupValue]);
 
-  async function fetchSellerOrders(searchVal: string) {
+  async function fetchSellerOrders(searchVal: string, options?: { silent?: boolean }) {
     const term = searchVal.trim();
     if (!term && !profile) return;
-    setLoading(true);
+    if (!options?.silent) {
+      setLoading(true);
+    }
 
     try {
+      const qs = new URLSearchParams();
+      if (term) qs.set("lookup", term);
+      if (profile?.payout_address) qs.set("payoutAddress", profile.payout_address);
+      if (profile?.phone) qs.set("phone", profile.phone);
+
+      const headers: Record<string, string> = {};
+      if (profile?.seller_secret_token) {
+        headers["x-seller-token"] = profile.seller_secret_token;
+      }
+
+      const apiRes = await fetch(`/api/seller/orders?${qs.toString()}`, {
+        headers,
+        cache: "no-store",
+      });
+      if (apiRes.ok) {
+        const apiData = (await apiRes.json().catch(() => null)) as {
+          success?: boolean;
+          orders?: EscrowOrder[];
+        } | null;
+        if (apiData?.success && Array.isArray(apiData.orders)) {
+          setOrders(apiData.orders);
+          return;
+        }
+      }
+
       let query = supabase.from("escrow_orders").select("*");
 
       if (profile?.seller_secret_token) {
@@ -107,7 +137,9 @@ export function SellerDashboard({ open, onClose, initialLookup }: SellerDashboar
     } catch (err) {
       console.warn("Failed to load seller orders:", err);
     } finally {
-      setLoading(false);
+      if (!options?.silent) {
+        setLoading(false);
+      }
     }
   }
 
@@ -139,38 +171,6 @@ export function SellerDashboard({ open, onClose, initialLookup }: SellerDashboar
       totalSettledZec: settled,
     };
   }, [orders]);
-
-  async function confirmWalletReceipt(orderId: string) {
-    setUpdatingId(orderId);
-    try {
-      const res = await fetch(`/api/orders/${orderId}/meta`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          payout_status: "SETTLED",
-          settled_at: new Date().toISOString(),
-        }),
-      });
-      if (res.ok) {
-        setOrders((prev) =>
-          prev.map((ord) => {
-            if (ord.id !== orderId) return ord;
-            const { metadata } = parseOrderMetadata(ord.delivery_notes);
-            metadata.payout_status = "SETTLED";
-            metadata.settled_at = new Date().toISOString();
-            return {
-              ...ord,
-              delivery_notes: JSON.stringify(metadata),
-            };
-          })
-        );
-      }
-    } catch (err) {
-      console.error("Failed to mark receipt:", err);
-    } finally {
-      setUpdatingId(null);
-    }
-  }
 
   if (!open) return null;
 
@@ -396,22 +396,6 @@ export function SellerDashboard({ open, onClose, initialLookup }: SellerDashboar
                             Explorer Tx
                           </a>
                         )}
-                        {isReleased && payoutStatus === "PROCESSING" && (
-                          <button
-                            type="button"
-                            onClick={() => void confirmWalletReceipt(ord.id)}
-                            disabled={updatingId === ord.id}
-                            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 text-xs font-semibold text-amber-400 transition-colors hover:bg-amber-500/20 disabled:opacity-50"
-                          >
-                            {updatingId === ord.id ? (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            ) : (
-                              <Check className="h-3.5 w-3.5" />
-                            )}
-                            Confirm Receipt
-                          </button>
-                        )}
-
                         <Link
                           href={orderHref}
                           onClick={onClose}
