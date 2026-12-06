@@ -120,7 +120,9 @@ export async function POST(
     }
 
     const requirePin = process.env.ZCASH_REQUIRE_HANDOVER_PIN === "true";
-    if ((requirePin || providedPin !== undefined) && !tokenCheck.pinVerified) {
+    const pinCheckRequested =
+      requirePin || (tokenCheck.hasStoredPin && Boolean(providedPin && providedPin.length > 0));
+    if (pinCheckRequested && !tokenCheck.pinVerified) {
       return NextResponse.json(
         { success: false, error: "Invalid 4-digit delivery handover PIN." },
         { status: 403 }

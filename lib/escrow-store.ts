@@ -444,9 +444,10 @@ export async function verifyBuyerOrderToken(
   authorized: boolean;
   claimed: boolean;
   pinVerified: boolean;
+  hasStoredPin: boolean;
 }> {
   if (!providedToken || typeof providedToken !== "string" || !providedToken.trim()) {
-    return { authorized: false, claimed: false, pinVerified: false };
+    return { authorized: false, claimed: false, pinVerified: false, hasStoredPin: false };
   }
 
   const admin = adminClient ?? getSupabaseAdmin();
@@ -457,7 +458,7 @@ export async function verifyBuyerOrderToken(
     .maybeSingle();
 
   if (error || !secret) {
-    return { authorized: false, claimed: false, pinVerified: false };
+    return { authorized: false, claimed: false, pinVerified: false, hasStoredPin: false };
   }
 
   const secretRow = secret as {
@@ -467,6 +468,7 @@ export async function verifyBuyerOrderToken(
     secret_hash?: string | null;
     buyer_token_hash?: string | null;
   };
+  const hasStoredPin = Boolean(secretRow.salt && secretRow.secret_hash);
 
   let tokenOk = false;
   let claimed = false;
@@ -480,13 +482,13 @@ export async function verifyBuyerOrderToken(
       );
     } else {
       // Unclaimed order on migrated schema: reject strictly
-      return { authorized: false, claimed: false, pinVerified: false };
+      return { authorized: false, claimed: false, pinVerified: false, hasStoredPin };
     }
   } else {
     // Pre-migration fallback strictly requires secret salt-bound HMAC match
     const anchor = secretRow.salt || secretRow.seller_secret_key;
     if (!anchor) {
-      return { authorized: false, claimed: false, pinVerified: false };
+      return { authorized: false, claimed: false, pinVerified: false, hasStoredPin };
     }
     claimed = Boolean(secretRow.salt);
     tokenOk = timingSafeStringMatch(
@@ -496,31 +498,30 @@ export async function verifyBuyerOrderToken(
   }
 
   if (!tokenOk) {
-    return { authorized: false, claimed, pinVerified: false };
+    return { authorized: false, claimed, pinVerified: false, hasStoredPin };
   }
 
   const requirePin = process.env.ZCASH_REQUIRE_HANDOVER_PIN === "true";
   const submittedPin = typeof providedPin === "string" ? providedPin.trim() : "";
-  const hasStoredPin = Boolean(secretRow.salt && secretRow.secret_hash);
   if (requirePin) {
     if (!hasStoredPin || !/^\d{4}$/.test(submittedPin)) {
-      return { authorized: false, claimed, pinVerified: false };
+      return { authorized: false, claimed, pinVerified: false, hasStoredPin };
     }
     const candidatePinHash = hashSaltedHandoverPin(secretRow.salt!, submittedPin);
     const pinMatch = timingSafeStringMatch(candidatePinHash, secretRow.secret_hash!);
-    return { authorized: pinMatch, claimed, pinVerified: pinMatch };
+    return { authorized: pinMatch, claimed, pinVerified: pinMatch, hasStoredPin };
   }
 
   if (submittedPin.length > 0 && hasStoredPin) {
     if (!/^\d{4}$/.test(submittedPin)) {
-      return { authorized: false, claimed, pinVerified: false };
+      return { authorized: false, claimed, pinVerified: false, hasStoredPin };
     }
     const candidatePinHash = hashSaltedHandoverPin(secretRow.salt!, submittedPin);
     const pinMatch = timingSafeStringMatch(candidatePinHash, secretRow.secret_hash!);
-    return { authorized: pinMatch, claimed, pinVerified: pinMatch };
+    return { authorized: pinMatch, claimed, pinVerified: pinMatch, hasStoredPin };
   }
 
-  return { authorized: true, claimed, pinVerified: false };
+  return { authorized: true, claimed, pinVerified: false, hasStoredPin };
 }
 
 export async function authorizeOrderActor(
