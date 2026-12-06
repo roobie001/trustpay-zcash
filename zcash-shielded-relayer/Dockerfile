@@ -39,20 +39,20 @@ RUN set -eux; \
   git fetch --depth 1 origin "${ZINGOLIB_COMMIT}"; \
   git checkout --detach FETCH_HEAD; \
   rm -f rust-toolchain.toml; \
+  cargo build --release --locked --package zingolib-cli --no-default-features --features nakednet-test-mode; \
+  built_bin="$(find /tmp/zingolib/target/release -maxdepth 1 -type f \( -name 'zingo-cli' -o -name 'zingolib-cli' \) | head -n 1)"; \
+  test -n "${built_bin}"; \
+  cp "${built_bin}" /usr/local/bin/zingo-cli; \
+  chmod +x /usr/local/bin/zingo-cli; \
   cp -r /tmp/trustpay-adapter /tmp/zingolib/trustpay-adapter; \
   rm -rf /tmp/trustpay-adapter; \
   sed -i 's|"bin/cli",|"bin/cli", "trustpay-adapter",|' Cargo.toml; \
-  cargo metadata --format-version 1 >/dev/null; \
+  cargo metadata --offline --format-version 1 >/dev/null 2>&1 || cargo metadata --format-version 1 >/dev/null; \
   grep -q 'name = "trustpay-zingo-adapter"' Cargo.lock; \
-  cargo install --path bin/cli --locked --no-default-features --features nakednet-test-mode; \
   cargo build --release --locked --package trustpay-zingo-adapter; \
   cp /tmp/zingolib/target/release/trustpay-zingo-adapter /usr/local/bin/trustpay-zingo-adapter; \
   chmod +x /usr/local/bin/trustpay-zingo-adapter; \
-  built_bin="$(find /usr/local/cargo/bin -maxdepth 1 -type f \( -name 'zingo-cli' -o -name 'zingolib-cli' \) | head -n 1)"; \
-  test -n "${built_bin}"; \
-  cp "${built_bin}" /usr/local/bin/zingo-cli; \
   rm -rf /tmp/zingolib; \
-  chmod +x /usr/local/bin/zingo-cli; \
   /usr/local/bin/zingo-cli --version; \
   /usr/local/bin/trustpay-zingo-adapter --help >/dev/null
 

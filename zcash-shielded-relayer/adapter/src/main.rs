@@ -110,7 +110,7 @@ fn encode_orchard_recipient(
         let ua_addr = div_u32.and_then(|idx| {
             wallet
                 .unified_addresses()
-                .get(&zingolib::wallet::keys::UnifiedAddressId {
+                .get(&zingolib::wallet::keys::unified::UnifiedAddressId {
                     account_id,
                     address_index: idx,
                 })
@@ -465,7 +465,7 @@ async fn derive_address_json(
                     .map_err(|e| format!("generate_unified_address failed: {e}"))?;
                 existing_max = Some(uid.address_index);
             }
-            let id = zingolib::wallet::keys::UnifiedAddressId {
+            let id = zingolib::wallet::keys::unified::UnifiedAddressId {
                 account_id: zip32::AccountId::ZERO,
                 address_index: target,
             };
@@ -691,11 +691,11 @@ async fn verify_txid_json(
     }
 
     if let Some(bundle) = tx.sapling_bundle() {
-        let domain = SaplingDomain::new(zip212_enforcement(&chain, effective_block_height));
+        let zip212 = zip212_enforcement(&chain, effective_block_height);
         let outputs: Vec<_> = bundle
             .shielded_outputs()
             .iter()
-            .map(|output| (domain, output.clone()))
+            .map(|output| (SaplingDomain::new(zip212), output.clone()))
             .collect();
         if !sapling_ivks.is_empty() && !outputs.is_empty() {
             for (output_index, decrypted) in try_note_decryption(&sapling_ivks, &outputs)
