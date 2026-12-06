@@ -404,7 +404,7 @@ export async function claimBuyerOrderToken(
         .eq("order_id", orderId)
         .is("buyer_token_hash", null);
       if (!onlyHashErr) {
-        return { issuedToken: freshToken, handoverPin, authorized: true, alreadyClaimed: false };
+        return { issuedToken: freshToken, authorized: true, alreadyClaimed: false };
       }
     }
     return { authorized: false, alreadyClaimed: true };
@@ -501,12 +501,22 @@ export async function verifyBuyerOrderToken(
 
   const requirePin = process.env.ZCASH_REQUIRE_HANDOVER_PIN === "true";
   const submittedPin = typeof providedPin === "string" ? providedPin.trim() : "";
-  if (requirePin || submittedPin.length > 0) {
-    if (!secretRow.salt || !secretRow.secret_hash || !/^\d{4}$/.test(submittedPin)) {
+  const hasStoredPin = Boolean(secretRow.salt && secretRow.secret_hash);
+  if (requirePin) {
+    if (!hasStoredPin || !/^\d{4}$/.test(submittedPin)) {
       return { authorized: false, claimed, pinVerified: false };
     }
-    const candidatePinHash = hashSaltedHandoverPin(secretRow.salt, submittedPin);
-    const pinMatch = timingSafeStringMatch(candidatePinHash, secretRow.secret_hash);
+    const candidatePinHash = hashSaltedHandoverPin(secretRow.salt!, submittedPin);
+    const pinMatch = timingSafeStringMatch(candidatePinHash, secretRow.secret_hash!);
+    return { authorized: pinMatch, claimed, pinVerified: pinMatch };
+  }
+
+  if (submittedPin.length > 0 && hasStoredPin) {
+    if (!/^\d{4}$/.test(submittedPin)) {
+      return { authorized: false, claimed, pinVerified: false };
+    }
+    const candidatePinHash = hashSaltedHandoverPin(secretRow.salt!, submittedPin);
+    const pinMatch = timingSafeStringMatch(candidatePinHash, secretRow.secret_hash!);
     return { authorized: pinMatch, claimed, pinVerified: pinMatch };
   }
 

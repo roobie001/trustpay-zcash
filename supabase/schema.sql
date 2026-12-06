@@ -105,6 +105,9 @@ create table if not exists escrow_order_secrets (
   buyer_token_hash text,
   created_at timestamptz not null default now()
 );
+alter table escrow_order_secrets add column if not exists secret_hash text;
+alter table escrow_order_secrets add column if not exists salt text;
+alter table escrow_order_secrets add column if not exists buyer_token_hash text;
 
 -- Payment Requests (per-order diversified Orchard addresses & invoice amounts)
 create table if not exists payment_requests (

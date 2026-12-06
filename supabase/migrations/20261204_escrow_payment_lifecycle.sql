@@ -67,8 +67,10 @@ end
 where payment_status = 'AWAITING_PAYMENT'
   and status <> 'PENDING_PAYMENT';
 
--- Buyer capability token hash stored alongside order secret (service_role only)
+-- Buyer capability token hash and handover PIN columns stored alongside order secret (service_role only)
 alter table escrow_order_secrets
+  add column if not exists salt text,
+  add column if not exists secret_hash text,
   add column if not exists buyer_token_hash text;
 
 -- 1. Payment Requests (1:1 per escrow order with unique diversified Orchard receiving address)
