@@ -320,6 +320,21 @@ async fn build_wallet_state_json(
         }
 
         let mut outgoing_notes = Vec::new();
+        for on in rec.outgoing_ironwood_notes() {
+            outgoing_notes.push(json::object! {
+                "pool" => "ironwood",
+                "output_index" => on.output_id().output_index(),
+                "value" => on.value(),
+                "recipient" => match on.encoded_recipient(&chain) {
+                    Ok(r) => json::JsonValue::String(r),
+                    Err(_) => json::JsonValue::Null,
+                },
+                "memo" => match memo_to_option(on.memo()) {
+                    Some(m) => json::JsonValue::String(m),
+                    None => json::JsonValue::Null,
+                },
+            });
+        }
         for on in rec.outgoing_orchard_notes() {
             outgoing_notes.push(json::object! {
                 "pool" => "orchard",

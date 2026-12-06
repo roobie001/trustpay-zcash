@@ -2431,6 +2431,17 @@ function parseBalances(balanceJson) {
     b.total_orchard_balance ?? orchardConfirmed + orchardUnconfirmed
   );
 
+  const ironwoodConfirmed = Number(
+    b.confirmed_ironwood_balance ?? b.spendable_ironwood_balance ?? b.ironwood_balance ?? 0
+  );
+  const ironwoodSpendable = Number(b.spendable_ironwood_balance ?? ironwoodConfirmed);
+  const ironwoodUnconfirmed = Number(
+    b.unconfirmed_ironwood_balance ?? b.pending_ironwood_balance ?? 0
+  );
+  const ironwoodTotal = Number(
+    b.total_ironwood_balance ?? ironwoodConfirmed + ironwoodUnconfirmed
+  );
+
   const saplingConfirmed = Number(
     b.confirmed_sapling_balance ??
     b.spendable_sapling_balance ??
@@ -2454,16 +2465,18 @@ function parseBalances(balanceJson) {
   );
 
   const unconfirmedShielded = Math.max(
-    orchardUnconfirmed + saplingUnconfirmed,
-    Math.max(0, orchardTotal - orchardConfirmed) + Math.max(0, saplingTotal - saplingConfirmed)
+    orchardUnconfirmed + ironwoodUnconfirmed + saplingUnconfirmed,
+    Math.max(0, orchardTotal - orchardConfirmed) +
+    Math.max(0, ironwoodTotal - ironwoodConfirmed) +
+    Math.max(0, saplingTotal - saplingConfirmed)
   );
   const totalShielded = Math.max(
-    orchardTotal + saplingTotal,
-    orchardConfirmed + saplingConfirmed + unconfirmedShielded
+    orchardTotal + ironwoodTotal + saplingTotal,
+    orchardConfirmed + ironwoodConfirmed + saplingConfirmed + unconfirmedShielded
   );
 
   return {
-    spendableShieldedZatoshis: orchardSpendable + saplingSpendable,
+    spendableShieldedZatoshis: orchardSpendable + ironwoodSpendable + saplingSpendable,
     totalShieldedZatoshis: totalShielded,
     unconfirmedShieldedZatoshis: unconfirmedShielded,
     spendableTransparentZatoshis: transparentSpendable,
@@ -3682,7 +3695,11 @@ function classifyObserverEventStatus(confirmations, txStatus, minConf = DEFAULT_
   return "CONFIRMED";
 }
 
-function reconcileObserverEvents(network, incomingNotes, { scannedHeight = null } = {}) {
+function reconcileObserverEvents(
+  network,
+  incomingNotes,
+  { scannedHeight = null, completeSnapshot = true } = {}
+) {
   const cache = walletCache[network];
   if (!cache.observerCheckpoint.updatedAt) {
     loadObserverCheckpoint(network);
@@ -3780,7 +3797,7 @@ function reconcileObserverEvents(network, incomingNotes, { scannedHeight = null 
   }
 
   // Detect mined/pending incoming notes that disappeared after a reorg when we have a complete scan snapshot
-  if (Array.isArray(incomingNotes) && scannedHeight !== null && scannedHeight > 0) {
+  if (completeSnapshot && Array.isArray(incomingNotes) && scannedHeight !== null && scannedHeight > 0) {
     for (const [key, prev] of Object.entries(known)) {
       if (!seenKeys.has(key) && prev.status !== "REORGED") {
         prev.status = "REORGED";
@@ -3880,9 +3897,12 @@ async function applyAdapterWalletStateToCache(network, cfg, adapterData, sourceL
   const cache = walletCache[network];
   const bal = adapterData.balance || {};
   const lackOrchard = bal.confirmed_orchard_balance === null && bal.total_orchard_balance === null;
+  const lackIronwood =
+    (bal.confirmed_ironwood_balance === undefined && bal.total_ironwood_balance === undefined) ||
+    (bal.confirmed_ironwood_balance === null && bal.total_ironwood_balance === null);
   const lackSapling = bal.confirmed_sapling_balance === null && bal.total_sapling_balance === null;
-  if (lackOrchard && lackSapling) {
-    throw new Error("zingo-cli wallet lacks shielded viewing capability for Orchard and Sapling.");
+  if (lackOrchard && lackIronwood && lackSapling) {
+    throw new Error("zingo-cli wallet lacks shielded viewing capability for Orchard, Ironwood, and Sapling.");
   }
   const nextBalances = parseBalances(bal);
   if (!Number.isFinite(nextBalances.totalShieldedZatoshis)) {
@@ -5020,12 +5040,12 @@ function loadAddressPool(network) {
         : [],
       available: Array.isArray(parsed?.available)
         ? parsed.available.filter(
-            (e) =>
-              e &&
-              typeof e.encodedAddress === "string" &&
-              e.encodedAddress.trim() &&
-              Number(e.addressIndex ?? 0) > 0
-          )
+          (e) =>
+            e &&
+            typeof e.encodedAddress === "string" &&
+            e.encodedAddress.trim() &&
+            Number(e.addressIndex ?? 0) > 0
+        )
         : [],
     };
   } catch {
@@ -5392,11 +5412,11 @@ async function verifyTxidDirect(network, cleanTxid) {
     try {
       const daemonRes = !walletCache[network]?.isSyncing
         ? await runAdapterDaemonCommand(
-            network,
-            cfg,
-            { cmd: "verify_txid", txid: cleanTxid, server: serverUrl },
-            Math.min(20_000, COMMAND_TIMEOUT_MS)
-          )
+          network,
+          cfg,
+          { cmd: "verify_txid", txid: cleanTxid, server: serverUrl },
+          Math.min(20_000, COMMAND_TIMEOUT_MS)
+        )
         : null;
       const res =
         daemonRes !== null
@@ -5494,7 +5514,7 @@ async function verifyTxidDirect(network, cleanTxid) {
             status: statusStr,
             datetime: txEntry.datetime,
           })),
-          { scannedHeight: cache.walletScannedHeight ?? blockHeight }
+          { scannedHeight: cache.walletScannedHeight ?? blockHeight, completeSnapshot: false }
         );
       }
 
@@ -6055,6 +6075,7 @@ export {
   triggerBackgroundSync,
   readAddressesAndBalance,
   readWalletStateIntoCache,
+  applyAdapterWalletStateToCache,
   reconcileObserverEvents,
   loadObserverCheckpoint,
   loadPayoutLedger,

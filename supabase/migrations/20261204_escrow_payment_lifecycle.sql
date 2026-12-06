@@ -38,7 +38,8 @@ alter table escrow_orders
   add column if not exists payment_expires_at timestamptz,
   add column if not exists block_height bigint,
   add column if not exists reorg_count integer not null default 0,
-  add column if not exists last_payment_event_at timestamptz;
+  add column if not exists last_payment_event_at timestamptz,
+  add column if not exists payout_lock_at timestamptz;
 
 create unique index if not exists idx_escrow_orders_receiving_address
   on escrow_orders (receiving_address)

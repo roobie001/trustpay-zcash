@@ -246,14 +246,17 @@ export async function executeVaultPayout(
   }
 
   const payoutZatoshis = zecToZatoshis(payoutAmountZec);
-  if (payoutZatoshis <= DUST_THRESHOLD_ZATOSHIS) {
-    throw new Error("Order payout amount is below Zcash minimum output threshold.");
+  if (!Number.isSafeInteger(payoutZatoshis) || payoutZatoshis <= 0) {
+    throw new Error("Order payout amount must be a positive ZEC value.");
   }
 
   const trimmedRecipient = recipientAddress.trim();
   const addrValidation = validateZcashAddressForNetwork(trimmedRecipient, network);
   if (!addrValidation.valid) {
     throw new Error(addrValidation.error || `Invalid Zcash ${network} recipient address.`);
+  }
+  if (!isShieldedZcashAddress(trimmedRecipient) && payoutZatoshis < DUST_THRESHOLD_ZATOSHIS) {
+    throw new Error("Transparent payout amount is below Zcash minimum output threshold.");
   }
 
   // 1. Primary Production Path: Dockerized zingo-cli Shielded Relayer (Orchard/Sapling/Unified/Transparent)

@@ -1156,6 +1156,7 @@ export async function acquirePayoutReleaseLock(
   const lockNow = new Date().toISOString();
 
   // Check existing durable payout_releases row first
+  let durableLockAcquired = false;
   try {
     const { data: existing, error: selErr } = await admin
       .from("payout_releases")
@@ -1200,6 +1201,7 @@ export async function acquirePayoutReleaseLock(
       if (retryErr) {
         return { acquired: false, reason: "Concurrent release lock contention." };
       }
+      durableLockAcquired = true;
     } else if (!selErr) {
       const { error: insErr } = await admin.from("payout_releases").insert({
         order_id: input.orderId,
@@ -1214,6 +1216,7 @@ export async function acquirePayoutReleaseLock(
       if (insErr) {
         return { acquired: false, reason: "Another payout release request was acquired concurrently." };
       }
+      durableLockAcquired = true;
     }
   } catch {
     // Fallback cleanly to atomic escrow_orders.payout_lock_at
@@ -1230,6 +1233,9 @@ export async function acquirePayoutReleaseLock(
     .select("id");
 
   if (lockErr) {
+    if (isMissingSchemaError(lockErr) && durableLockAcquired) {
+      return { acquired: true, lockTimestamp: lockNow };
+    }
     return { acquired: false, reason: lockErr.message };
   }
   if (!lockRows || lockRows.length === 0) {
@@ -1329,9 +1335,6 @@ export async function transitionPayoutReleaseState(
     if (input.txid) {
       fallbackPatch.status = "FUNDS_RELEASED";
       fallbackPatch.release_txid = input.txid;
-      fallbackPatch.payout_lock_at = null;
-    } else if (input.toStatus === "RELEASE_FAILED") {
-      fallbackPatch.payout_lock_at = null;
     }
     await admin
       .from("escrow_orders")
