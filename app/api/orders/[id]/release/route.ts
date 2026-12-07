@@ -23,7 +23,6 @@ export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
 interface ReleaseRequestBody {
-  handoverPin?: string;
   buyerToken?: string;
   idempotencyKey?: string;
 }
@@ -101,11 +100,10 @@ export async function POST(
       );
     }
 
-    // 4. Strictly Read-Only Buyer Capability Token Authorization + Salted Handover PIN Verification
+    // 4. Strictly Read-Only Buyer Capability Token Authorization
     const providedBuyerToken =
       request.headers.get("x-buyer-token") ?? body?.buyerToken ?? null;
-    const providedPin = typeof body?.handoverPin === "string" ? body.handoverPin.trim() : undefined;
-    const tokenCheck = await verifyBuyerOrderToken(id, providedBuyerToken, providedPin, admin);
+    const tokenCheck = await verifyBuyerOrderToken(id, providedBuyerToken, admin);
 
     if (!tokenCheck.claimed || !tokenCheck.authorized) {
       return NextResponse.json(
@@ -115,16 +113,6 @@ export async function POST(
             ? "Buyer authorization has not been claimed for this order."
             : "Valid buyer authorization token is required to confirm delivery and release escrow funds.",
         },
-        { status: 403 }
-      );
-    }
-
-    const requirePin = process.env.ZCASH_REQUIRE_HANDOVER_PIN === "true";
-    const pinCheckRequested =
-      requirePin || (tokenCheck.hasStoredPin && Boolean(providedPin && providedPin.length > 0));
-    if (pinCheckRequested && !tokenCheck.pinVerified) {
-      return NextResponse.json(
-        { success: false, error: "Invalid 4-digit delivery handover PIN." },
         { status: 403 }
       );
     }

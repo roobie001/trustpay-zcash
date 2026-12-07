@@ -267,8 +267,8 @@ export function DisputeDrawer({
               <li className="flex items-start gap-2.5 rounded-xl border border-slate-800/80 bg-[#0B1120] p-3 text-xs">
                 <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
                 <div>
-                  <span className="font-semibold text-white">3. Delivery SLA &amp; Handover PIN</span>
-                  <p className="mt-0.5 text-xs text-slate-400">Rider timestamp &amp; 4-digit handover verification.</p>
+                  <span className="font-semibold text-white">3. Delivery SLA &amp; Fulfillment Log</span>
+                  <p className="mt-0.5 text-xs text-slate-400">Dispatch timestamp, rider phone &amp; delivery confirmation.</p>
                 </div>
               </li>
               <li className="flex items-start gap-2.5 rounded-xl border border-slate-800/80 bg-[#0B1120] p-3 text-xs">

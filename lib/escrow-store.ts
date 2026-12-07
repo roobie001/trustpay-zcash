@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from "crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
 import type { EscrowOrder } from "@/lib/supabase";
@@ -132,15 +132,6 @@ export function deriveFallbackBuyerToken(orderId: string, salt: string): string 
   return createHmac("sha256", getCapabilitySigningSecret())
     .update(`trustpay-buyer:${orderId}:${salt}`)
     .digest("hex");
-}
-
-export function generateRandomHandoverPin(): string {
-  return String(randomInt(1000, 10000));
-}
-
-export function hashSaltedHandoverPin(salt: string, pin: string): string {
-  const hex = createHash("sha256").update(`${salt}:${pin}`, "utf8").digest("hex");
-  return `pinsha256:${hex}`;
 }
 
 export function generateCapabilityToken(): string {
@@ -337,7 +328,6 @@ export async function claimBuyerOrderToken(
   adminClient?: SupabaseClient
 ): Promise<{
   issuedToken?: string;
-  handoverPin?: string;
   authorized: boolean;
   alreadyClaimed: boolean;
 }> {
@@ -378,24 +368,21 @@ export async function claimBuyerOrderToken(
 
   const freshToken = generateCapabilityToken();
   const freshHash = hashCapabilityToken(freshToken);
-  const handoverPin = generateRandomHandoverPin();
-  const pinSalt = randomBytes(16).toString("hex");
-  const pinHash = hashSaltedHandoverPin(pinSalt, handoverPin);
+  const fallbackSalt = randomBytes(16).toString("hex");
 
   if ("buyer_token_hash" in secretRow) {
     const { data: claimedRows, error: upErr } = await admin
       .from("escrow_order_secrets")
       .update({
         buyer_token_hash: freshHash,
-        salt: pinSalt,
-        secret_hash: pinHash,
+        salt: fallbackSalt,
       })
       .eq("order_id", orderId)
       .is("buyer_token_hash", null)
       .select("order_id");
 
     if (!upErr && Array.isArray(claimedRows) && claimedRows.length > 0) {
-      return { issuedToken: freshToken, handoverPin, authorized: true, alreadyClaimed: false };
+      return { issuedToken: freshToken, authorized: true, alreadyClaimed: false };
     }
     if (upErr && isMissingSchemaError(upErr)) {
       const { error: onlyHashErr } = await admin
@@ -411,7 +398,6 @@ export async function claimBuyerOrderToken(
   }
 
   // Pre-migration DB without buyer_token_hash column: anchor deterministic HMAC on newly persisted random salt
-  const fallbackSalt = pinSalt;
   const fallbackToken = deriveFallbackBuyerToken(orderId, fallbackSalt);
   if (providedToken && secretRow.salt) {
     const expectedPrev = deriveFallbackBuyerToken(orderId, secretRow.salt);
@@ -425,29 +411,26 @@ export async function claimBuyerOrderToken(
 
   await admin
     .from("escrow_order_secrets")
-    .update({ salt: fallbackSalt, secret_hash: pinHash })
+    .update({ salt: fallbackSalt })
     .eq("order_id", orderId);
 
-  return { issuedToken: fallbackToken, handoverPin, authorized: true, alreadyClaimed: false };
+  return { issuedToken: fallbackToken, authorized: true, alreadyClaimed: false };
 }
 
 /**
- * Strictly read-only verification of the buyer capability token (and optional salted handover PIN).
+ * Strictly read-only verification of the buyer capability token.
  * Never mints, issues, or claims a buyer token and rejects missing/unclaimed authorization.
  */
 export async function verifyBuyerOrderToken(
   orderId: string,
   providedToken?: string | null,
-  providedPin?: string | null,
   adminClient?: SupabaseClient
 ): Promise<{
   authorized: boolean;
   claimed: boolean;
-  pinVerified: boolean;
-  hasStoredPin: boolean;
 }> {
   if (!providedToken || typeof providedToken !== "string" || !providedToken.trim()) {
-    return { authorized: false, claimed: false, pinVerified: false, hasStoredPin: false };
+    return { authorized: false, claimed: false };
   }
 
   const admin = adminClient ?? getSupabaseAdmin();
@@ -458,17 +441,15 @@ export async function verifyBuyerOrderToken(
     .maybeSingle();
 
   if (error || !secret) {
-    return { authorized: false, claimed: false, pinVerified: false, hasStoredPin: false };
+    return { authorized: false, claimed: false };
   }
 
   const secretRow = secret as {
     order_id: string;
     seller_secret_key?: string | null;
     salt?: string | null;
-    secret_hash?: string | null;
     buyer_token_hash?: string | null;
   };
-  const hasStoredPin = Boolean(secretRow.salt && secretRow.secret_hash);
 
   let tokenOk = false;
   let claimed = false;
@@ -482,13 +463,13 @@ export async function verifyBuyerOrderToken(
       );
     } else {
       // Unclaimed order on migrated schema: reject strictly
-      return { authorized: false, claimed: false, pinVerified: false, hasStoredPin };
+      return { authorized: false, claimed: false };
     }
   } else {
     // Pre-migration fallback strictly requires secret salt-bound HMAC match
     const anchor = secretRow.salt || secretRow.seller_secret_key;
     if (!anchor) {
-      return { authorized: false, claimed: false, pinVerified: false, hasStoredPin };
+      return { authorized: false, claimed: false };
     }
     claimed = Boolean(secretRow.salt);
     tokenOk = timingSafeStringMatch(
@@ -497,31 +478,7 @@ export async function verifyBuyerOrderToken(
     );
   }
 
-  if (!tokenOk) {
-    return { authorized: false, claimed, pinVerified: false, hasStoredPin };
-  }
-
-  const requirePin = process.env.ZCASH_REQUIRE_HANDOVER_PIN === "true";
-  const submittedPin = typeof providedPin === "string" ? providedPin.trim() : "";
-  if (requirePin) {
-    if (!hasStoredPin || !/^\d{4}$/.test(submittedPin)) {
-      return { authorized: false, claimed, pinVerified: false, hasStoredPin };
-    }
-    const candidatePinHash = hashSaltedHandoverPin(secretRow.salt!, submittedPin);
-    const pinMatch = timingSafeStringMatch(candidatePinHash, secretRow.secret_hash!);
-    return { authorized: pinMatch, claimed, pinVerified: pinMatch, hasStoredPin };
-  }
-
-  if (submittedPin.length > 0 && hasStoredPin) {
-    if (!/^\d{4}$/.test(submittedPin)) {
-      return { authorized: false, claimed, pinVerified: false, hasStoredPin };
-    }
-    const candidatePinHash = hashSaltedHandoverPin(secretRow.salt!, submittedPin);
-    const pinMatch = timingSafeStringMatch(candidatePinHash, secretRow.secret_hash!);
-    return { authorized: pinMatch, claimed, pinVerified: pinMatch, hasStoredPin };
-  }
-
-  return { authorized: true, claimed, pinVerified: false, hasStoredPin };
+  return { authorized: tokenOk, claimed };
 }
 
 export async function authorizeOrderActor(
@@ -535,7 +492,7 @@ export async function authorizeOrderActor(
   const admin = adminClient ?? getSupabaseAdmin();
 
   if (creds.buyerToken && creds.buyerToken.trim()) {
-    const check = await verifyBuyerOrderToken(order.id, creds.buyerToken.trim(), undefined, admin);
+    const check = await verifyBuyerOrderToken(order.id, creds.buyerToken.trim(), admin);
     if (check.authorized) {
       return { authorized: true, role: "buyer" };
     }
@@ -676,16 +633,12 @@ export async function createEscrowOrderTransactional(
     network: ZcashNetwork;
     sellerDashboardKey: string;
     buyerToken?: string | null;
-    handoverPin?: string | null;
     perOrderDerived: boolean;
   },
   adminClient?: SupabaseClient
 ): Promise<{ orderId: string }> {
   const admin = adminClient ?? getSupabaseAdmin();
   const buyerTokenHash = input.buyerToken ? hashCapabilityToken(input.buyerToken) : null;
-  const pinSalt = input.handoverPin ? randomBytes(16).toString("hex") : null;
-  const pinHash =
-    input.handoverPin && pinSalt ? hashSaltedHandoverPin(pinSalt, input.handoverPin) : null;
 
   // Try atomic Postgres RPC first (all inserts + audit inside a single DB transaction)
   try {
@@ -706,8 +659,8 @@ export async function createEscrowOrderTransactional(
       p_network: input.network,
       p_seller_secret_key: input.sellerDashboardKey,
       p_buyer_token_hash: buyerTokenHash,
-      p_secret_hash: pinHash,
-      p_salt: pinSalt,
+      p_secret_hash: null,
+      p_salt: null,
       p_per_order_derived: input.perOrderDerived,
     });
     if (!rpcErr && typeof rpcOrderId === "string" && rpcOrderId) {
@@ -766,8 +719,6 @@ export async function createEscrowOrderTransactional(
         requiredConfirmations: input.requiredConfirmations,
         expiresAt: input.expiresAt,
         buyerToken: input.buyerToken,
-        pinSalt,
-        pinHash,
         deliveryNotes: input.deliveryNotes,
       },
       admin

@@ -12,7 +12,6 @@ import { computeOrderTotalZatoshis, parseZecToZatoshis } from "@/lib/zcash-amoun
 import {
   createEscrowOrderTransactional,
   generateCapabilityToken,
-  generateRandomHandoverPin,
   getDefaultPaymentExpiresAt,
   getDefaultRequiredConfirmations,
 } from "@/lib/escrow-store";
@@ -205,7 +204,6 @@ export async function POST(request: NextRequest) {
 
     const sellerDashboardKey = randomBytes(32).toString("hex");
     const buyerToken = body.claim_buyer === true ? generateCapabilityToken() : null;
-    const handoverPin = body.claim_buyer === true ? generateRandomHandoverPin() : null;
 
     const { orderId } = await createEscrowOrderTransactional(
       {
@@ -225,7 +223,6 @@ export async function POST(request: NextRequest) {
         network,
         sellerDashboardKey,
         buyerToken,
-        handoverPin,
         perOrderDerived: Boolean(derivedValid),
       },
       admin
@@ -236,7 +233,6 @@ export async function POST(request: NextRequest) {
       id: orderId,
       sellerKey: sellerDashboardKey,
       ...(buyerToken ? { buyerToken } : {}),
-      ...(handoverPin ? { handoverPin } : {}),
       network,
       escrow_vault_address: receivingAddress,
       receiving_address: receivingAddress,

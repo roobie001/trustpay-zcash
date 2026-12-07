@@ -11,7 +11,6 @@ import {
   Eye,
   EyeOff,
   FileCheck2,
-  KeyRound,
   LayoutDashboard,
   Loader2,
   Lock,
@@ -35,9 +34,9 @@ import {
 import { formatZecEquivalents, getZecRates, type ZecRates } from "@/lib/format";
 import {
   getRecentDeals,
-  getSavedBuyerOrderPin,
   getSavedBuyerOrderToken,
   parseOrderMetadata,
+  saveBuyerOrderToken,
   updateDealStatus,
 } from "@/lib/storage";
 import {
@@ -76,6 +75,10 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
   const [copiedTracking, setCopiedTracking] = useState(false);
   const [copiedAddress, setCopiedAddress] = useState(false);
   const [copiedReceipt, setCopiedReceipt] = useState(false);
+  const [buyerToken, setBuyerToken] = useState<string | null>(null);
+  const [copiedBuyerReleaseLink, setCopiedBuyerReleaseLink] = useState(false);
+  const [buyerRecoveryInput, setBuyerRecoveryInput] = useState("");
+  const [buyerRecoveryError, setBuyerRecoveryError] = useState<string | null>(null);
 
   // Dispatch Modal state
   const [dispatchModalOpen, setDispatchModalOpen] = useState(false);
@@ -98,6 +101,52 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
   useEffect(() => {
     void getZecRates().then(setRates);
   }, []);
+
+  // Hydrate private buyer capability token from URL (#buyer=... or ?buyer=...) or localStorage and scrub URL bar
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    let active = true;
+    const queryToken = searchParams.get("buyer");
+    const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+    const hashToken = hashParams.get("buyer");
+    const urlCandidate = (hashToken || queryToken || "").trim();
+    const validUrlToken = /^[a-f0-9]{64}$/i.test(urlCandidate)
+      ? urlCandidate.toLowerCase()
+      : null;
+
+    if (validUrlToken) {
+      saveBuyerOrderToken(id, validUrlToken);
+      try {
+        const cleaned = new URL(window.location.href);
+        cleaned.searchParams.delete("buyer");
+        if (hashToken) {
+          hashParams.delete("buyer");
+          const nextHash = hashParams.toString();
+          cleaned.hash = nextHash ? `#${nextHash}` : "";
+        }
+        window.history.replaceState(null, "", cleaned.toString());
+      } catch {
+        // Ignore history errors
+      }
+    }
+
+    const resolved = validUrlToken || getSavedBuyerOrderToken(id);
+    const timer = window.setTimeout(() => {
+      if (!active) return;
+      if (resolved) {
+        setBuyerToken(resolved);
+        if (validUrlToken) {
+          setError(null);
+          setBuyerRecoveryError(null);
+        }
+      }
+    }, 0);
+
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [id, searchParams]);
 
   // Hydrate order and verify seller credentials
   useEffect(() => {
@@ -407,17 +456,15 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
     setBusy(true);
     setError(null);
     try {
-      const buyerToken = getSavedBuyerOrderToken(id);
-      const handoverPin = getSavedBuyerOrderPin(id);
+      const activeBuyerToken = buyerToken || getSavedBuyerOrderToken(id);
       const response = await fetch(`/api/orders/${id}/release`, {
         method: "POST",
         headers: {
           "content-type": "application/json",
-          ...(buyerToken ? { "x-buyer-token": buyerToken } : {}),
+          ...(activeBuyerToken ? { "x-buyer-token": activeBuyerToken } : {}),
         },
         body: JSON.stringify({
-          buyerToken: buyerToken ?? undefined,
-          handoverPin: handoverPin ?? undefined,
+          buyerToken: activeBuyerToken ?? undefined,
         }),
       });
       const data = (await response.json()) as {
@@ -582,10 +629,6 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
   const isDispatched = order.status === "DISPATCHED";
   const isHeld = order.status === "HELD_IN_ESCROW";
   const isPending = order.status === "PENDING_PAYMENT";
-
-  // Buyer-only server-generated 4-digit handover PIN saved at checkout
-  const handoverPin = getSavedBuyerOrderPin(order.id) ?? "••••";
-  const pinDigits = handoverPin.split("");
 
   // Strict role separation: Only authorized sellers (with verified key) have seller view
   const isSeller = Boolean(sellerAuthorized && activeSellerKey);
@@ -1055,7 +1098,7 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
       )}
 
       {/* =========================================================================
-          BUYER VIEW: HANDOVER PIN & RIDER CALL & ESCROW VAULT SECURED
+          BUYER VIEW: ESCROW VAULT SECURED, FULFILLMENT DETAILS & RELEASE
           ========================================================================= */}
       {isBuyer && (
         <div className="mb-5 space-y-5">
@@ -1072,67 +1115,126 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
                     Your deposit of <span className="font-mono font-bold text-amber-400">{formatZec(total)}</span> is securely locked in escrow. The seller (<span className="font-semibold text-slate-200">{order.seller_name}</span>) has been notified to dispatch your package.
                   </p>
                   <p className="mt-2 text-[11px] text-slate-400">
-                    Once dispatched with a rider, your 4-digit Handover PIN will activate here to verify physical delivery.
+                    Once dispatched by the seller, confirm delivery right here to release shielded funds to the seller.
                   </p>
+                  {buyerToken && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const url = `${window.location.origin}/order/${order.id}#buyer=${encodeURIComponent(buyerToken)}`;
+                        await navigator.clipboard.writeText(url);
+                        setCopiedBuyerReleaseLink(true);
+                        setTimeout(() => setCopiedBuyerReleaseLink(false), 2000);
+                      }}
+                      className={`${secondaryButtonClass} mt-3 px-3 py-1.5 text-xs`}
+                    >
+                      {copiedBuyerReleaseLink ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                      {copiedBuyerReleaseLink ? "Copied Private Release Link" : "Copy Private Release Link"}
+                    </button>
+                  )}
                 </div>
               </div>
             </div>
           )}
-          {/* Once DISPATCHED: Show 4-Digit Handover PIN & Rider Call */}
-          {isDispatched && (
-            <div className={`${cardClass} border-amber-500/40 bg-amber-500/5 p-6 sm:p-7 text-center shadow-lg shadow-black/20`}>
-              <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-xl border border-amber-500/30 bg-amber-500/10 text-amber-500">
-                <KeyRound className="h-5 w-5" />
-              </div>
-              <h3 className="text-base sm:text-lg font-bold text-white tracking-tight">
-                Your Delivery Handover PIN
-              </h3>
-              <p className="mt-1.5 text-xs sm:text-sm text-slate-300 leading-relaxed max-w-sm mx-auto">
-                Share this 4-digit code with the dispatch rider or seller <span className="font-semibold text-white">ONLY</span> after inspecting your package or receiving fulfillment.
-              </p>
 
-              {/* 4 Deterministic PIN Digit Boxes */}
-              <div className="my-5 flex justify-center gap-3 font-mono text-2xl sm:text-3xl font-bold">
-                {pinDigits.map((digit, i) => (
-                  <span
-                    key={i}
-                    className="flex h-14 w-12 sm:h-16 sm:w-14 items-center justify-center rounded-2xl border-2 border-amber-500/70 bg-[#030712] text-amber-400 shadow-md shadow-amber-500/10 tabular-nums"
-                  >
-                    {digit}
-                  </span>
-                ))}
+          {/* Once DISPATCHED: Show Rider Contact / Fulfillment Note if present */}
+          {isDispatched &&
+            ((metadata.rider_phone && metadata.rider_phone !== "Digital / Direct Pickup") ||
+              metadata.waybill_notes) && (
+              <div className={`${cardClass} border-amber-500/40 bg-amber-500/5 p-5 sm:p-6 shadow-lg shadow-black/20`}>
+                <div className="flex items-start gap-3">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-amber-500/30 bg-amber-500/10 text-amber-500">
+                    <Truck className="h-5 w-5" />
+                  </div>
+                  <div className="flex-1 space-y-2.5">
+                    <div>
+                      <h3 className="text-sm sm:text-base font-bold text-white tracking-tight">
+                        Order Dispatched — Delivery Details
+                      </h3>
+                      <p className="mt-0.5 text-xs text-slate-300 leading-relaxed">
+                        Inspect your package or fulfillment before confirming delivery below.
+                      </p>
+                    </div>
+                    {metadata.rider_phone && metadata.rider_phone !== "Digital / Direct Pickup" && (
+                      <a
+                        href={`tel:${metadata.rider_phone}`}
+                        className={`${secondaryButtonClass} inline-flex px-4 py-2 text-xs`}
+                      >
+                        <PhoneCall className="h-3.5 w-3.5" />
+                        Call Rider ({metadata.rider_phone})
+                      </a>
+                    )}
+                    {metadata.waybill_notes && (
+                      <div className="rounded-xl border border-slate-800 bg-[#030712] p-3 text-xs text-slate-300">
+                        <span className="font-semibold text-amber-400">Fulfillment Note: </span>
+                        {metadata.waybill_notes}
+                      </div>
+                    )}
+                  </div>
+                </div>
               </div>
-
-              {metadata.rider_phone && metadata.rider_phone !== "Digital / Direct Pickup" ? (
-                <div className="mt-4 flex flex-col items-center justify-center gap-2 sm:flex-row">
-                  <a
-                    href={`tel:${metadata.rider_phone}`}
-                    className={`${primaryButtonClass} w-full sm:w-auto px-7`}
-                  >
-                    <PhoneCall className="h-4 w-4" />
-                    Call Rider ({metadata.rider_phone})
-                  </a>
-                </div>
-              ) : metadata.waybill_notes ? (
-                <div className="mt-4 rounded-xl border border-slate-800 bg-[#030712] p-3 text-xs text-slate-300">
-                  <span className="font-semibold text-amber-400">Fulfillment Note: </span>
-                  {metadata.waybill_notes}
-                </div>
-              ) : null}
-            </div>
-          )}
+            )}
 
           {/* Confirm Delivery & Release Action for Buyer */}
           {isDispatched && (
-            <button
-              type="button"
-              onClick={() => void releaseFunds()}
-              disabled={busy}
-              className={`${primaryButtonClass} w-full py-4 text-base font-bold`}
-            >
-              {busy ? <Loader2 className="h-5 w-5 animate-spin" /> : <Wallet className="h-5 w-5" />}
-              {busy ? "Broadcasting ZEC Payout..." : `Confirm Delivery & Release ${formatZec(total)}`}
-            </button>
+            <div className="space-y-3">
+              <button
+                type="button"
+                onClick={() => void releaseFunds()}
+                disabled={busy}
+                className={`${primaryButtonClass} w-full py-4 text-base font-bold`}
+              >
+                {busy ? <Loader2 className="h-5 w-5 animate-spin" /> : <Wallet className="h-5 w-5" />}
+                {busy ? "Broadcasting ZEC Payout..." : `Confirm Delivery & Release ${formatZec(total)}`}
+              </button>
+
+              {!buyerToken && (
+                <div className={`${cardClass} border-amber-500/30 bg-amber-500/5 p-4 text-xs`}>
+                  <p className="font-semibold text-amber-300">
+                    Switched browsers or devices since paying?
+                  </p>
+                  <p className="mt-1 text-slate-300 leading-relaxed">
+                    Paste the Private Release Link (or 64-character buyer key) from the browser where you paid to unlock release on this device:
+                  </p>
+                  <div className="mt-2.5 flex flex-col gap-2 sm:flex-row">
+                    <input
+                      value={buyerRecoveryInput}
+                      onChange={(e) => {
+                        setBuyerRecoveryInput(e.target.value);
+                        setBuyerRecoveryError(null);
+                      }}
+                      placeholder="Paste private release link or 64-char buyer key"
+                      className={`${inputClass} flex-1 font-mono text-xs`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const raw = buyerRecoveryInput.trim();
+                        const match = raw.match(/([a-f0-9]{64})/i);
+                        if (!match) {
+                          setBuyerRecoveryError("Paste a valid Private Release Link or 64-character buyer key.");
+                          return;
+                        }
+                        const extracted = match[1].toLowerCase();
+                        saveBuyerOrderToken(order.id, extracted);
+                        setBuyerToken(extracted);
+                        setBuyerRecoveryInput("");
+                        setBuyerRecoveryError(null);
+                        setError(null);
+                      }}
+                      className={`${secondaryButtonClass} shrink-0 px-4 py-2 text-xs`}
+                    >
+                      Unlock Release
+                    </button>
+                  </div>
+                  {buyerRecoveryError && (
+                    <p role="alert" className="mt-1.5 text-xs text-red-300">
+                      {buyerRecoveryError}
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
           )}
 
           {/* Manual Payment Verification (for Zingo! or direct wallet transfers) */}

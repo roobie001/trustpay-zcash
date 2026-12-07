@@ -110,7 +110,6 @@ export async function POST(
   return NextResponse.json({
     success: true,
     buyerToken: tokenCheck.issuedToken ?? providedToken ?? undefined,
-    handoverPin: tokenCheck.handoverPin ?? undefined,
     buyer_address: formattedAddress,
   });
 }

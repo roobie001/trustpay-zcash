@@ -81,7 +81,6 @@ const SELLER_PROFILE_KEY = "trustpay:seller-profile";
 const SELLER_TOKEN_KEY = "trustpay:seller-token";
 const BUYER_PROFILE_KEY = "trustpay:buyer-profile";
 const BUYER_ORDER_TOKEN_PREFIX = "trustpay:buyer-token:";
-const BUYER_ORDER_PIN_PREFIX = "trustpay:buyer-pin:";
 const NETWORK_KEY = "trustpay:zcash-network";
 const RECENT_DEALS_KEY = "trustpay:recent-deals";
 const ORDER_META_PREFIX = "trustpay:order-meta:";
@@ -99,24 +98,6 @@ export function saveBuyerOrderToken(orderId: string, token: string): void {
   if (typeof window === "undefined" || !orderId || !token) return;
   try {
     window.localStorage.setItem(`${BUYER_ORDER_TOKEN_PREFIX}${orderId}`, token);
-  } catch {
-    // Ignore storage quota errors
-  }
-}
-
-export function getSavedBuyerOrderPin(orderId: string): string | null {
-  if (typeof window === "undefined" || !orderId) return null;
-  try {
-    return window.localStorage.getItem(`${BUYER_ORDER_PIN_PREFIX}${orderId}`) || null;
-  } catch {
-    return null;
-  }
-}
-
-export function saveBuyerOrderPin(orderId: string, pin: string): void {
-  if (typeof window === "undefined" || !orderId || !pin) return;
-  try {
-    window.localStorage.setItem(`${BUYER_ORDER_PIN_PREFIX}${orderId}`, pin);
   } catch {
     // Ignore storage quota errors
   }

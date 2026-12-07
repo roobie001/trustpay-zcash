@@ -5,6 +5,7 @@ import Link from "next/link";
 import {
   ArrowRight,
   Check,
+  Copy,
   ExternalLink,
   EyeOff,
   Shield,
@@ -20,10 +21,8 @@ import { formatZecEquivalents, getZecRates, type ZecRates } from "@/lib/format";
 import { DEFAULT_DIAL_CODE, toE164 } from "@/lib/phone";
 import { VAULT_NAME } from "@/lib/constants";
 import {
-  getSavedBuyerOrderPin,
   getSavedBuyerOrderToken,
   getSavedBuyerProfile,
-  saveBuyerOrderPin,
   saveBuyerOrderToken,
   saveBuyerProfile,
   saveRecentDeal,
@@ -57,6 +56,10 @@ export function PayClient({ initialOrder }: PayClientProps) {
   const [awaitingConfirmation, setAwaitingConfirmation] = useState(false);
   const [toastVerified, setToastVerified] = useState(false);
   const [rates, setRates] = useState<ZecRates | null>(null);
+  const [buyerToken, setBuyerToken] = useState<string | null>(() =>
+    getSavedBuyerOrderToken(initialOrder.id)
+  );
+  const [copiedBuyerLink, setCopiedBuyerLink] = useState(false);
 
   // Load live rates
   useEffect(() => {
@@ -317,7 +320,6 @@ export function PayClient({ initialOrder }: PayClientProps) {
       const lockData = (await lockRes.json().catch(() => ({}))) as {
         success?: boolean;
         buyerToken?: string;
-        handoverPin?: string;
         buyer_address?: string;
         error?: string;
       };
@@ -327,11 +329,7 @@ export function PayClient({ initialOrder }: PayClientProps) {
       }
       if (lockData.buyerToken) {
         saveBuyerOrderToken(order.id, lockData.buyerToken);
-      }
-      if (lockData.handoverPin) {
-        saveBuyerOrderPin(order.id, lockData.handoverPin);
-      } else {
-        void getSavedBuyerOrderPin(order.id);
+        setBuyerToken(lockData.buyerToken);
       }
       setOrder((curr) => ({
         ...curr,
@@ -489,7 +487,14 @@ export function PayClient({ initialOrder }: PayClientProps) {
           </p>
 
           <div className="mt-6 flex flex-col gap-3 sm:flex-row">
-            <Link href={`/order/${order.id}`} className={`${primaryButtonClass} flex-1`}>
+            <Link
+              href={
+                buyerToken
+                  ? `/order/${order.id}#buyer=${encodeURIComponent(buyerToken)}`
+                  : `/order/${order.id}`
+              }
+              className={`${primaryButtonClass} flex-1`}
+            >
               Track Order &amp; Delivery <ArrowRight className="h-4 w-4" />
             </Link>
 
@@ -504,6 +509,29 @@ export function PayClient({ initialOrder }: PayClientProps) {
               </a>
             )}
           </div>
+
+          {buyerToken && (
+            <div className="mt-4 rounded-xl border border-slate-800 bg-[#030712] p-3.5 text-left">
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                <p className="text-xs text-slate-300 leading-relaxed">
+                  Keep this <span className="font-semibold text-white">Private Release Link</span> if you switch browsers or devices before confirming delivery.
+                </p>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const url = `${window.location.origin}/order/${order.id}#buyer=${encodeURIComponent(buyerToken)}`;
+                    await navigator.clipboard.writeText(url);
+                    setCopiedBuyerLink(true);
+                    setTimeout(() => setCopiedBuyerLink(false), 2000);
+                  }}
+                  className={`${secondaryButtonClass} shrink-0 px-3 py-1.5 text-xs`}
+                >
+                  {copiedBuyerLink ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                  {copiedBuyerLink ? "Copied Link" : "Copy Release Link"}
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       ) : (
         /* Buyer Checkout Form */
