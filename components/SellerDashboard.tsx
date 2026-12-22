@@ -36,10 +36,11 @@ interface SellerDashboardProps {
 }
 
 export function SellerDashboard({ open, onClose, initialLookup }: SellerDashboardProps) {
-  const [profile] = useState(() => getSavedSellerProfile());
-  const [lookupValue, setLookupValue] = useState(
-    initialLookup || profile?.phone || profile?.payout_address || ""
-  );
+  const [profile, setProfile] = useState(() => getSavedSellerProfile());
+  const [lookupValue, setLookupValue] = useState(initialLookup || "");
+  const [syncTokenInput, setSyncTokenInput] = useState("");
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [syncingToken, setSyncingToken] = useState(false);
   const [orders, setOrders] = useState<EscrowOrder[]>([]);
   const [loading, setLoading] = useState(false);
   const [rates, setRates] = useState<ZecRates | null>(null);
@@ -76,9 +77,13 @@ export function SellerDashboard({ open, onClose, initialLookup }: SellerDashboar
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, lookupValue]);
 
-  async function fetchSellerOrders(searchVal: string, options?: { silent?: boolean }) {
+  async function fetchSellerOrders(searchVal: string, options?: { silent?: boolean; overrideToken?: string }) {
+    const activeToken = options?.overrideToken || profile?.seller_secret_token || "";
+    if (!activeToken) {
+      setOrders([]);
+      return;
+    }
     const term = searchVal.trim();
-    if (!term && !profile) return;
     if (!options?.silent) {
       setLoading(true);
     }
@@ -86,60 +91,80 @@ export function SellerDashboard({ open, onClose, initialLookup }: SellerDashboar
     try {
       const qs = new URLSearchParams();
       if (term) qs.set("lookup", term);
-      if (profile?.payout_address) qs.set("payoutAddress", profile.payout_address);
-      if (profile?.phone) qs.set("phone", profile.phone);
-
-      const headers: Record<string, string> = {};
-      if (profile?.seller_secret_token) {
-        headers["x-seller-token"] = profile.seller_secret_token;
-      }
 
       const apiRes = await fetch(`/api/seller/orders?${qs.toString()}`, {
-        headers,
+        headers: {
+          "x-seller-token": activeToken,
+        },
         cache: "no-store",
       });
-      if (apiRes.ok) {
-        const apiData = (await apiRes.json().catch(() => null)) as {
-          success?: boolean;
-          orders?: EscrowOrder[];
-        } | null;
-        if (apiData?.success && Array.isArray(apiData.orders)) {
-          setOrders(apiData.orders);
-          return;
+      if (!apiRes.ok) {
+        if (apiRes.status === 401) {
+          setOrders([]);
         }
+        return;
       }
-
-      let query = supabase.from("escrow_orders").select("*");
-
-      if (profile?.seller_secret_token) {
-        if (term) {
-          query = query.or(
-            `seller_phone.ilike.%${term}%,vendor_address.ilike.%${term}%,seller_name.ilike.%${term}%`
-          );
-        } else if (profile.payout_address) {
-          query = query.or(
-            `vendor_address.eq.${profile.payout_address},seller_phone.eq.${profile.phone}`
-          );
-        }
-      } else if (term) {
-        query = query.or(
-          `seller_phone.ilike.%${term}%,vendor_address.ilike.%${term}%,seller_name.ilike.%${term}%`
-        );
+      const apiData = (await apiRes.json().catch(() => null)) as {
+        success?: boolean;
+        orders?: EscrowOrder[];
+      } | null;
+      if (apiData?.success && Array.isArray(apiData.orders)) {
+        setOrders(apiData.orders);
       }
-
-      const { data, error: fetchError } = await query.order("created_at", { ascending: false });
-
-      if (fetchError) {
-        throw new Error(fetchError.message);
-      }
-
-      setOrders(data || []);
     } catch (err) {
       console.warn("Failed to load seller orders:", err);
     } finally {
       if (!options?.silent) {
         setLoading(false);
       }
+    }
+  }
+
+  async function handleSellerTokenSync(e: React.FormEvent) {
+    e.preventDefault();
+    setSyncError(null);
+    const raw = syncTokenInput.trim();
+    const match = raw.match(/([a-f0-9]{64})/i);
+    if (!match) {
+      setSyncError("Paste your Device Sync Link or 64-character seller token.");
+      return;
+    }
+    const token = match[1].toLowerCase();
+    setSyncingToken(true);
+    try {
+      const res = await fetch(`/api/seller?token=${encodeURIComponent(token)}`, {
+        cache: "no-store",
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        success?: boolean;
+        seller?: {
+          store_name: string;
+          social_handle?: string | null;
+          payout_address: string;
+          seller_secret_token?: string;
+        };
+        error?: string;
+      };
+      if (!res.ok || !data.seller) {
+        setSyncError(data.error || "Seller token was not found.");
+        return;
+      }
+      const { saveSellerProfile } = await import("@/lib/storage");
+      const nextProfile = {
+        store_name: data.seller.store_name,
+        phone: profile?.phone || "",
+        social_handle: data.seller.social_handle ?? "",
+        payout_address: data.seller.payout_address,
+        seller_secret_token: token,
+      };
+      saveSellerProfile(nextProfile);
+      setProfile(nextProfile);
+      setSyncTokenInput("");
+      await fetchSellerOrders(lookupValue, { overrideToken: token });
+    } catch (err) {
+      setSyncError(err instanceof Error ? err.message : "Unable to sync seller account.");
+    } finally {
+      setSyncingToken(false);
     }
   }
 
@@ -207,40 +232,68 @@ export function SellerDashboard({ open, onClose, initialLookup }: SellerDashboar
           </button>
         </div>
 
-        {/* Search & Lookup Bar */}
+        {/* Search / Sync Bar */}
         <div className="border-b border-slate-800 bg-[#030712]/60 p-4">
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              void fetchSellerOrders(lookupValue);
-            }}
-            className="flex gap-2"
-          >
-            <div className="relative flex-1 min-w-0">
-              <Search className="pointer-events-none absolute inset-y-0 left-3 my-auto h-4 w-4 text-slate-400" />
-              <input
-                value={lookupValue}
-                onChange={(e) => setLookupValue(e.target.value)}
-                placeholder="Phone or Zcash address"
-                className={`${inputClass} font-mono text-xs sm:text-sm pl-10 h-11 rounded-xl`}
-              />
-            </div>
-            <button
-              type="submit"
-              disabled={loading}
-              className={`${primaryButtonClass} shrink-0 px-4 text-xs font-semibold`}
+          {profile?.seller_secret_token ? (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void fetchSellerOrders(lookupValue);
+              }}
+              className="flex gap-2"
             >
-              {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : "Lookup"}
-            </button>
-            <button
-              type="button"
-              onClick={() => void fetchSellerOrders(lookupValue)}
-              title="Refresh"
-              className={`${secondaryButtonClass} shrink-0 px-3`}
-            >
-              <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
-            </button>
-          </form>
+              <div className="relative flex-1 min-w-0">
+                <Search className="pointer-events-none absolute inset-y-0 left-3 my-auto h-4 w-4 text-slate-400" />
+                <input
+                  value={lookupValue}
+                  onChange={(e) => setLookupValue(e.target.value)}
+                  placeholder="Filter my orders (item title, ID, or status)"
+                  className={`${inputClass} font-mono text-xs sm:text-sm pl-10 h-11 rounded-xl`}
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={loading}
+                className={`${primaryButtonClass} shrink-0 px-4 text-xs font-semibold`}
+              >
+                {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : "Filter"}
+              </button>
+              <button
+                type="button"
+                onClick={() => void fetchSellerOrders(lookupValue)}
+                title="Refresh"
+                className={`${secondaryButtonClass} shrink-0 px-3`}
+              >
+                <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={(e) => void handleSellerTokenSync(e)} className="space-y-2">
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <input
+                  value={syncTokenInput}
+                  onChange={(e) => {
+                    setSyncTokenInput(e.target.value);
+                    setSyncError(null);
+                  }}
+                  placeholder="Paste Device Sync Link (?sellerToken=...) or 64-character seller token"
+                  className={`${inputClass} flex-1 font-mono text-xs h-11 rounded-xl`}
+                />
+                <button
+                  type="submit"
+                  disabled={syncingToken}
+                  className={`${primaryButtonClass} shrink-0 px-4 text-xs font-semibold`}
+                >
+                  {syncingToken ? <Loader2 className="h-4 w-4 animate-spin" /> : "Unlock Seller Ledger"}
+                </button>
+              </div>
+              {syncError && (
+                <p role="alert" className="text-xs text-red-300">
+                  {syncError}
+                </p>
+              )}
+            </form>
+          )}
         </div>
 
         {/* Scrollable Content */}

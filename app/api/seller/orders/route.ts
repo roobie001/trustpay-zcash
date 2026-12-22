@@ -1,70 +1,55 @@
 import { NextRequest, NextResponse } from "next/server";
 import { syncRecentPendingOrders } from "@/lib/payment-verifier";
+import { mergeOrderMetadata, parseOrderMetadata } from "@/lib/storage";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-function sanitizeOrFilterValue(value: string | null | undefined): string {
-  if (typeof value !== "string") return "";
-  return value.replace(/[,()*\\"'`\r\n]/g, "").trim().slice(0, 180);
-}
-
 function looksLikeMainnetAddress(value: string): boolean {
   return /^(u1|zs1|t1|t3)[0-9a-zA-Z]{20,}$/.test(value);
 }
 
+const SAFE_SELLER_ORDER_COLUMNS =
+  "id, item_title, amount, delivery_fee, status, payment_status, network, created_at, deposit_txid, fund_txid, release_txid, escrow_vault_address, vendor_address, delivery_notes";
+
 export async function GET(req: NextRequest) {
   try {
-    const params = req.nextUrl.searchParams;
-    const term = sanitizeOrFilterValue(params.get("lookup"));
-    const payoutAddressParam = sanitizeOrFilterValue(params.get("payoutAddress"));
-    const phoneParam = sanitizeOrFilterValue(params.get("phone"));
     const sellerToken = req.headers.get("x-seller-token")?.trim() || "";
-
-    const admin = getSupabaseAdmin();
-    let sellerPayoutAddress = payoutAddressParam;
-
-    if (!sellerPayoutAddress && /^[a-f0-9]{64}$/i.test(sellerToken)) {
-      const { data: sellerRow } = await admin
-        .from("sellers")
-        .select("payout_address")
-        .eq("seller_secret_token", sellerToken)
-        .maybeSingle();
-      if (sellerRow?.payout_address) {
-        sellerPayoutAddress = sanitizeOrFilterValue(sellerRow.payout_address);
-      }
+    if (!/^[a-f0-9]{64}$/i.test(sellerToken)) {
+      return NextResponse.json(
+        { success: false, error: "Seller authentication token is required." },
+        { status: 401 }
+      );
     }
 
-    if (!term && !sellerPayoutAddress && !phoneParam) {
-      return NextResponse.json({ success: true, orders: [] });
+    const admin = getSupabaseAdmin();
+    const { data: sellerRow, error: sellerErr } = await admin
+      .from("sellers")
+      .select("id, payout_address")
+      .eq("seller_secret_token", sellerToken)
+      .maybeSingle();
+
+    if (sellerErr || !sellerRow) {
+      return NextResponse.json(
+        { success: false, error: "Invalid seller authentication token." },
+        { status: 401 }
+      );
     }
 
     // Reconcile recent observer events and any pending TXID hints before returning seller orders
     const syncTasks: Promise<unknown>[] = [
       syncRecentPendingOrders("testnet", admin).catch(() => null),
     ];
-    if (looksLikeMainnetAddress(term) || looksLikeMainnetAddress(sellerPayoutAddress)) {
+    if (looksLikeMainnetAddress(sellerRow.payout_address || "")) {
       syncTasks.push(syncRecentPendingOrders("mainnet", admin).catch(() => null));
     }
     await Promise.all(syncTasks);
 
-    let query = admin.from("escrow_orders").select("*");
-    if (term) {
-      query = query.or(
-        `seller_phone.ilike.%${term}%,vendor_address.ilike.%${term}%,seller_name.ilike.%${term}%`
-      );
-    } else if (sellerPayoutAddress && phoneParam) {
-      query = query.or(
-        `vendor_address.eq.${sellerPayoutAddress},seller_phone.eq.${phoneParam}`
-      );
-    } else if (sellerPayoutAddress) {
-      query = query.eq("vendor_address", sellerPayoutAddress);
-    } else if (phoneParam) {
-      query = query.eq("seller_phone", phoneParam);
-    }
-
-    const { data, error } = await query
+    const { data, error } = await admin
+      .from("escrow_orders")
+      .select(SAFE_SELLER_ORDER_COLUMNS)
+      .eq("seller_id", sellerRow.id)
       .order("created_at", { ascending: false })
       .limit(100);
 
@@ -75,9 +60,46 @@ export async function GET(req: NextRequest) {
       );
     }
 
+    const term = (req.nextUrl.searchParams.get("lookup") || "").trim().toLowerCase();
+
+    const minimalOrders = (data || [])
+      .filter((row) => {
+        if (!term) return true;
+        return (
+          String(row.item_title || "").toLowerCase().includes(term) ||
+          String(row.id || "").toLowerCase().includes(term) ||
+          String(row.status || "").toLowerCase().includes(term)
+        );
+      })
+      .map((row) => {
+        const { metadata } = parseOrderMetadata(row.delivery_notes);
+        const safeNotes = mergeOrderMetadata(null, {
+          network: metadata.network ?? (row.network === "mainnet" ? "mainnet" : "testnet"),
+          payout_status: metadata.payout_status,
+          payout_explorer_url: metadata.payout_explorer_url,
+        });
+
+        return {
+          id: row.id,
+          item_title: row.item_title,
+          amount: row.amount,
+          delivery_fee: row.delivery_fee,
+          status: row.status,
+          payment_status: row.payment_status ?? null,
+          network: row.network ?? null,
+          created_at: row.created_at,
+          deposit_txid: row.deposit_txid ?? null,
+          fund_txid: row.fund_txid ?? null,
+          release_txid: row.release_txid ?? null,
+          escrow_vault_address: row.escrow_vault_address,
+          vendor_address: row.vendor_address,
+          delivery_notes: safeNotes,
+        };
+      });
+
     return NextResponse.json({
       success: true,
-      orders: data || [],
+      orders: minimalOrders,
     });
   } catch (err) {
     return NextResponse.json(
