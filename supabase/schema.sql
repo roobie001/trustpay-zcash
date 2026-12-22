@@ -104,11 +104,13 @@ create table if not exists escrow_order_secrets (
   secret_hash text,
   salt text,
   buyer_token_hash text,
+  buyer_claim_hash text,
   created_at timestamptz not null default now()
 );
 alter table escrow_order_secrets add column if not exists secret_hash text;
 alter table escrow_order_secrets add column if not exists salt text;
 alter table escrow_order_secrets add column if not exists buyer_token_hash text;
+alter table escrow_order_secrets add column if not exists buyer_claim_hash text;
 
 -- Payment Requests (per-order diversified Orchard addresses & invoice amounts)
 create table if not exists payment_requests (
@@ -225,7 +227,8 @@ create or replace function create_escrow_order_atomic(
   p_buyer_token_hash text,
   p_secret_hash text,
   p_salt text,
-  p_per_order_derived boolean default true
+  p_per_order_derived boolean default true,
+  p_buyer_claim_hash text default null
 ) returns uuid
 language plpgsql
 security definer
@@ -278,6 +281,7 @@ begin
     order_id,
     seller_secret_key,
     buyer_token_hash,
+    buyer_claim_hash,
     secret_hash,
     salt
   )
@@ -285,6 +289,7 @@ begin
     v_order_id,
     p_seller_secret_key,
     p_buyer_token_hash,
+    p_buyer_claim_hash,
     p_secret_hash,
     p_salt
   );
@@ -339,9 +344,9 @@ end;
 $$;
 
 revoke all on function public.create_escrow_order_atomic(
-  text, numeric, numeric, text, text, text, uuid, text, text, integer, bigint, integer, timestamptz, text, text, text, text, text, boolean
+  text, numeric, numeric, text, text, text, uuid, text, text, integer, bigint, integer, timestamptz, text, text, text, text, text, boolean, text
 ) from public, anon, authenticated;
 
 grant execute on function public.create_escrow_order_atomic(
-  text, numeric, numeric, text, text, text, uuid, text, text, integer, bigint, integer, timestamptz, text, text, text, text, text, boolean
+  text, numeric, numeric, text, text, text, uuid, text, text, integer, bigint, integer, timestamptz, text, text, text, text, text, boolean, text
 ) to service_role;

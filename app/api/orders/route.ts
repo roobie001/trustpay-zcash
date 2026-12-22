@@ -213,6 +213,7 @@ export async function POST(request: NextRequest) {
 
     const sellerDashboardKey = randomBytes(32).toString("hex");
     const buyerToken = body.claim_buyer === true ? generateCapabilityToken() : null;
+    const claimSecret = body.claim_buyer === true ? null : generateCapabilityToken();
 
     const { orderId } = await createEscrowOrderTransactional(
       {
@@ -232,6 +233,7 @@ export async function POST(request: NextRequest) {
         network,
         sellerDashboardKey,
         buyerToken,
+        buyerClaimSecret: claimSecret,
         perOrderDerived: Boolean(derivedValid),
       },
       admin
@@ -242,6 +244,7 @@ export async function POST(request: NextRequest) {
       id: orderId,
       sellerKey: sellerDashboardKey,
       ...(buyerToken ? { buyerToken } : {}),
+      ...(claimSecret ? { claimSecret } : {}),
       network,
       escrow_vault_address: receivingAddress,
       receiving_address: receivingAddress,

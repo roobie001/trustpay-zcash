@@ -59,7 +59,48 @@ export function PayClient({ initialOrder }: PayClientProps) {
   const [buyerToken, setBuyerToken] = useState<string | null>(() =>
     getSavedBuyerOrderToken(initialOrder.id)
   );
+  const [claimSecret, setClaimSecret] = useState<string | null>(null);
   const [copiedBuyerLink, setCopiedBuyerLink] = useState(false);
+
+  // Extract and cache per-order #claim=<secret> from URL fragment, then scrub from address bar
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const storageKey = `trustpay_claim_${initialOrder.id}`;
+    const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+    const searchParams = new URLSearchParams(window.location.search);
+    const urlCandidate = (hashParams.get("claim") || searchParams.get("claim") || "").trim();
+    const validClaim = /^[a-f0-9]{64}$/i.test(urlCandidate) ? urlCandidate.toLowerCase() : null;
+    if (validClaim) {
+      try {
+        window.sessionStorage.setItem(storageKey, validClaim);
+      } catch {
+        // Ignore storage errors
+      }
+      if (hashParams.has("claim") || searchParams.has("claim")) {
+        hashParams.delete("claim");
+        searchParams.delete("claim");
+        const nextQuery = searchParams.toString();
+        const nextHash = hashParams.toString();
+        window.history.replaceState(
+          null,
+          "",
+          `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ""}${nextHash ? `#${nextHash}` : ""}`
+        );
+      }
+    }
+    let storedClaim: string | null = validClaim;
+    if (!storedClaim) {
+      try {
+        storedClaim = window.sessionStorage.getItem(storageKey);
+      } catch {
+        storedClaim = null;
+      }
+    }
+    const timer = window.setTimeout(() => {
+      if (storedClaim) setClaimSecret(storedClaim);
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [initialOrder.id]);
 
   // Load live rates
   useEffect(() => {
@@ -281,15 +322,27 @@ export function PayClient({ initialOrder }: PayClientProps) {
 
     // Persist buyer details & capability lock strictly through authenticated backend endpoint
     try {
+      let activeClaim = claimSecret;
+      if (!activeClaim && typeof window !== "undefined") {
+        try {
+          activeClaim = window.sessionStorage.getItem(`trustpay_claim_${order.id}`);
+        } catch {
+          activeClaim = null;
+        }
+      }
       const lockRes = await fetch(`/api/orders/${encodeURIComponent(order.id)}/buyer`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          ...(activeClaim ? { "x-claim-secret": activeClaim } : {}),
+        },
         body: JSON.stringify({
           buyer_name: buyerName.trim(),
           buyer_phone: phone,
           doorstep_address: trimmedAddress || undefined,
           landmark: trimmedLandmark || undefined,
           buyerToken: getSavedBuyerOrderToken(order.id),
+          ...(activeClaim ? { claimSecret: activeClaim } : {}),
         }),
       });
       const lockData = (await lockRes.json().catch(() => ({}))) as {

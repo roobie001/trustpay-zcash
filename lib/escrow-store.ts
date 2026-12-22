@@ -325,11 +325,13 @@ export async function getHydratedOrder(
 export async function claimBuyerOrderToken(
   orderId: string,
   providedToken?: string | null,
-  adminClient?: SupabaseClient
+  adminClient?: SupabaseClient,
+  providedClaimSecret?: string | null
 ): Promise<{
   issuedToken?: string;
   authorized: boolean;
   alreadyClaimed: boolean;
+  claimRequired?: boolean;
 }> {
   const admin = adminClient ?? getSupabaseAdmin();
   const [{ data: orderRow }, { data: secret, error }] = await Promise.all([
@@ -347,6 +349,7 @@ export async function claimBuyerOrderToken(
     salt?: string | null;
     secret_hash?: string | null;
     buyer_token_hash?: string | null;
+    buyer_claim_hash?: string | null;
   };
 
   // Already claimed: only the current token holder passes; never mint/overwrite
@@ -364,6 +367,18 @@ export async function claimBuyerOrderToken(
   // Only allow first-time claim while order is unpaid / pre-fulfillment or previously unlocked
   if (orderRow.status !== "PENDING_PAYMENT" && Boolean(orderRow.buyer_name)) {
     return { authorized: false, alreadyClaimed: true };
+  }
+
+  // Require valid per-order claim secret when buyer_claim_hash is present; allow legacy NULL orders
+  if (typeof secretRow.buyer_claim_hash === "string" && secretRow.buyer_claim_hash.length > 0) {
+    const cleanClaim = typeof providedClaimSecret === "string" ? providedClaimSecret.trim().toLowerCase() : "";
+    if (!cleanClaim) {
+      return { authorized: false, alreadyClaimed: false, claimRequired: true };
+    }
+    const claimHash = hashCapabilityToken(cleanClaim);
+    if (!timingSafeStringMatch(claimHash, secretRow.buyer_claim_hash)) {
+      return { authorized: false, alreadyClaimed: false, claimRequired: true };
+    }
   }
 
   const freshToken = generateCapabilityToken();
@@ -634,16 +649,20 @@ export async function createEscrowOrderTransactional(
     network: ZcashNetwork;
     sellerDashboardKey: string;
     buyerToken?: string | null;
+    buyerClaimSecret?: string | null;
     perOrderDerived: boolean;
   },
   adminClient?: SupabaseClient
 ): Promise<{ orderId: string }> {
   const admin = adminClient ?? getSupabaseAdmin();
   const buyerTokenHash = input.buyerToken ? hashCapabilityToken(input.buyerToken) : null;
+  const buyerClaimHash = input.buyerClaimSecret
+    ? hashCapabilityToken(input.buyerClaimSecret.trim().toLowerCase())
+    : null;
 
   // Try atomic Postgres RPC first (all inserts + audit inside a single DB transaction)
   try {
-    const { data: rpcOrderId, error: rpcErr } = await admin.rpc("create_escrow_order_atomic", {
+    let { data: rpcOrderId, error: rpcErr } = await admin.rpc("create_escrow_order_atomic", {
       p_item_title: input.itemTitle,
       p_amount: input.amount,
       p_delivery_fee: input.deliveryFee,
@@ -663,7 +682,43 @@ export async function createEscrowOrderTransactional(
       p_secret_hash: null,
       p_salt: null,
       p_per_order_derived: input.perOrderDerived,
+      ...(buyerClaimHash ? { p_buyer_claim_hash: buyerClaimHash } : {}),
     });
+    if (
+      buyerClaimHash &&
+      rpcErr &&
+      (isMissingSchemaError(rpcErr) || rpcErr.code === "42883" || rpcErr.code === "PGRST202")
+    ) {
+      const legacyRpc = await admin.rpc("create_escrow_order_atomic", {
+        p_item_title: input.itemTitle,
+        p_amount: input.amount,
+        p_delivery_fee: input.deliveryFee,
+        p_seller_name: input.sellerName,
+        p_seller_phone: input.sellerPhone,
+        p_delivery_notes: input.deliveryNotes,
+        p_seller_id: input.sellerId,
+        p_vendor_address: input.vendorAddress,
+        p_receiving_address: input.receivingAddress,
+        p_address_index: input.addressIndex,
+        p_expected_amount_zatoshis: input.expectedAmountZatoshis,
+        p_required_confirmations: input.requiredConfirmations,
+        p_payment_expires_at: input.expiresAt,
+        p_network: input.network,
+        p_seller_secret_key: input.sellerDashboardKey,
+        p_buyer_token_hash: buyerTokenHash,
+        p_secret_hash: null,
+        p_salt: null,
+        p_per_order_derived: input.perOrderDerived,
+      });
+      rpcOrderId = legacyRpc.data;
+      rpcErr = legacyRpc.error;
+      if (!rpcErr && typeof rpcOrderId === "string" && rpcOrderId) {
+        await admin
+          .from("escrow_order_secrets")
+          .update({ buyer_claim_hash: buyerClaimHash })
+          .eq("order_id", rpcOrderId);
+      }
+    }
     if (!rpcErr && typeof rpcOrderId === "string" && rpcOrderId) {
       return { orderId: rpcOrderId };
     }
@@ -720,6 +775,7 @@ export async function createEscrowOrderTransactional(
         requiredConfirmations: input.requiredConfirmations,
         expiresAt: input.expiresAt,
         buyerToken: input.buyerToken,
+        buyerClaimHash,
         deliveryNotes: input.deliveryNotes,
       },
       admin
@@ -758,6 +814,7 @@ export async function persistNewOrderPaymentSetup(
     requiredConfirmations: number;
     expiresAt: string;
     buyerToken?: string | null;
+    buyerClaimHash?: string | null;
     pinSalt?: string | null;
     pinHash?: string | null;
     deliveryNotes: string | null;
@@ -765,9 +822,10 @@ export async function persistNewOrderPaymentSetup(
   adminClient?: SupabaseClient
 ): Promise<void> {
   const admin = adminClient ?? getSupabaseAdmin();
-  if (input.buyerToken || input.pinSalt) {
+  if (input.buyerToken || input.buyerClaimHash || input.pinSalt) {
     const secPatch: Record<string, unknown> = {};
     if (input.buyerToken) secPatch.buyer_token_hash = hashCapabilityToken(input.buyerToken);
+    if (input.buyerClaimHash) secPatch.buyer_claim_hash = input.buyerClaimHash;
     if (input.pinSalt && input.pinHash) {
       secPatch.salt = input.pinSalt;
       secPatch.secret_hash = input.pinHash;

@@ -277,12 +277,15 @@ export function CreateEscrowModal({ open, onClose }: Props) {
       const data = (await response.json()) as {
         id?: string;
         sellerKey?: string;
+        claimSecret?: string;
         error?: string;
       };
 
       if (!response.ok || !data.id) throw new Error(data.error ?? "Failed to create order.");
 
-      const payLink = `${window.location.origin}/pay/${data.id}`;
+      const payLink = `${window.location.origin}/pay/${data.id}${
+        data.claimSecret ? `#claim=${encodeURIComponent(data.claimSecret)}` : ""
+      }`;
       const trackLink = `${window.location.origin}/order/${data.id}${
         data.sellerKey ? `?key=${encodeURIComponent(data.sellerKey)}` : ""
       }`;

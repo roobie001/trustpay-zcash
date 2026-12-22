@@ -20,6 +20,7 @@ export async function POST(
     doorstep_address?: string;
     landmark?: string;
     buyerToken?: string;
+    claimSecret?: string;
   } | null;
 
   if (!body || typeof body.buyer_name !== "string" || !body.buyer_name.trim()) {
@@ -47,7 +48,18 @@ export async function POST(
   }
 
   const providedToken = request.headers.get("x-buyer-token") ?? body.buyerToken ?? null;
-  const tokenCheck = await claimBuyerOrderToken(id, providedToken, admin);
+  const providedClaimSecret = request.headers.get("x-claim-secret") ?? body.claimSecret ?? null;
+  const tokenCheck = await claimBuyerOrderToken(id, providedToken, admin, providedClaimSecret);
+
+  if (!tokenCheck.authorized && tokenCheck.claimRequired) {
+    return NextResponse.json(
+      {
+        success: false,
+        error: "A valid per-order buyer claim link is required to initialize checkout for this order.",
+      },
+      { status: 403 }
+    );
+  }
 
   if (!tokenCheck.authorized && tokenCheck.alreadyClaimed) {
     return NextResponse.json(
