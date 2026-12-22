@@ -30,10 +30,12 @@ export async function GET(_request: NextRequest, { params }: RouteContext) {
     return NextResponse.json({ success: false, error: "Order not found." }, { status: 404 });
   }
 
+  const safeOutcome = { ...outcome };
+  delete safeOutcome.order;
   return NextResponse.json(
     {
       success: true,
-      ...outcome,
+      ...safeOutcome,
       receivedZatoshis: outcome.receivedAmountZatoshis,
       expectedZatoshis: outcome.expectedAmountZatoshis,
     },
@@ -73,10 +75,12 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
     if (outcome.error === "Escrow order not found.") {
       return NextResponse.json({ success: false, error: "Order not found." }, { status: 404 });
     }
+    const safeOutcome = { ...outcome };
+    delete safeOutcome.order;
     return NextResponse.json(
       {
         success: outcome.verified || outcome.found || Boolean(outcome.syncing),
-        ...outcome,
+        ...safeOutcome,
         receivedZatoshis: outcome.receivedAmountZatoshis,
         expectedZatoshis: outcome.expectedAmountZatoshis,
       },
@@ -104,12 +108,15 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
     return NextResponse.json({ success: false, error: "Order not found." }, { status: 404 });
   }
 
+  const safeOutcome = { ...outcome };
+  delete safeOutcome.order;
+
   if (!outcome.verified) {
     if (outcome.syncing || outcome.found) {
       return NextResponse.json(
         {
           success: false,
-          ...outcome,
+          ...safeOutcome,
           status: outcome.syncing ? "syncing" : outcome.paymentStatus,
           receivedZatoshis: outcome.receivedAmountZatoshis,
           expectedZatoshis: outcome.expectedAmountZatoshis,
@@ -124,7 +131,7 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
     return NextResponse.json(
       {
         success: false,
-        ...outcome,
+        ...safeOutcome,
         receivedZatoshis: outcome.receivedAmountZatoshis,
         expectedZatoshis: outcome.expectedAmountZatoshis,
       },
@@ -135,7 +142,7 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
   return NextResponse.json(
     {
       success: true,
-      ...outcome,
+      ...safeOutcome,
       receivedZatoshis: outcome.receivedAmountZatoshis,
       expectedZatoshis: outcome.expectedAmountZatoshis,
     },

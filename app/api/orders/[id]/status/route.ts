@@ -7,6 +7,7 @@ import {
   getHydratedOrder,
   recordEscrowAuditLog,
 } from "@/lib/escrow-store";
+import { checkOrderReadAuth, sanitizeDeliveryNotesForRole } from "@/lib/order-read-auth";
 import {
   reconcilePendingOrderRelease,
   verifyOrderPayment,
@@ -30,7 +31,7 @@ function matchesSecret(value: unknown, expected: string): boolean {
 }
 
 export async function GET(
-  _request: NextRequest,
+  request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params;
@@ -55,6 +56,13 @@ export async function GET(
     }
   }
 
+  const readRole = await checkOrderReadAuth(request, hydrated.order, admin);
+  const safeNotes = sanitizeDeliveryNotesForRole(
+    hydrated.order.delivery_notes,
+    readRole,
+    hydrated.order.status
+  );
+
   return NextResponse.json(
     {
       success: true,
@@ -73,7 +81,7 @@ export async function GET(
       deposit_txid: hydrated.order.deposit_txid,
       fund_txid: hydrated.order.fund_txid,
       release_txid: hydrated.order.release_txid,
-      delivery_notes: hydrated.order.delivery_notes,
+      delivery_notes: safeNotes,
     },
     { headers: { "Cache-Control": "no-store, max-age=0" } }
   );

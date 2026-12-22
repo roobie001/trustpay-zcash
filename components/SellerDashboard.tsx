@@ -14,7 +14,7 @@ import {
   ShieldCheck,
   X,
 } from "lucide-react";
-import { supabase, type EscrowOrder } from "@/lib/supabase";
+import type { EscrowOrder } from "@/lib/supabase";
 import { explorerTxUrl, formatZec, isTestnetZcashAddress } from "@/lib/zcash";
 import { formatZecEquivalents, getZecRates, type ZecRates } from "@/lib/format";
 import {
@@ -58,21 +58,8 @@ export function SellerDashboard({ open, onClose, initialLookup }: SellerDashboar
       void fetchSellerOrders(lookupValue, { silent: true });
     }, 12_000);
 
-    // Subscribe to live escrow_orders table changes so the seller ledger and summary cards update in real time
-    const channel = supabase
-      .channel("seller_dashboard_orders")
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "escrow_orders" },
-        () => {
-          void fetchSellerOrders(lookupValue, { silent: true });
-        }
-      )
-      .subscribe();
-
     return () => {
       clearInterval(interval);
-      void supabase.removeChannel(channel);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, lookupValue]);

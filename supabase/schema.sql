@@ -197,13 +197,9 @@ alter table payout_releases enable row level security;
 alter table observer_checkpoints enable row level security;
 alter table escrow_audit_logs enable row level security;
 
--- Drop permissive write policies if present; mutations happen strictly via server service_role
+-- Drop permissive public/anon policies; all reads and writes happen strictly via server service_role
 drop policy if exists "Anyone can read escrow orders" on escrow_orders;
-create policy "Anyone can read escrow orders" on escrow_orders for select using (true);
-
 drop policy if exists "Sellers can read their profile by token" on sellers;
-create policy "Sellers can read their profile by token" on sellers for select using (true);
-
 drop policy if exists "Anyone can update escrow orders except release" on escrow_orders;
 drop policy if exists "Anyone can create escrow orders" on escrow_orders;
 drop policy if exists "Anyone can create sellers" on sellers;

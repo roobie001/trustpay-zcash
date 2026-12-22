@@ -12,11 +12,12 @@ import {
   Wallet,
   X,
 } from "lucide-react";
-import { supabase } from "@/lib/supabase";
 import { formatZec } from "@/lib/zcash";
 import {
   getRecentDeals,
   mergeRecentDeals,
+  saveBuyerOrderToken,
+  saveSellerProfile,
   type DealRecord,
 } from "@/lib/storage";
 import {
@@ -48,57 +49,129 @@ export function RecentDeals({ onOpenSellerDashboard }: RecentDealsProps) {
     setSyncResult(null);
 
     try {
-      // Query Supabase escrow_orders safely matching buyer_phone, seller_phone, vendor_address, or buyer_address
-      const { data, error } = await supabase
-        .from("escrow_orders")
-        .select("id, item_title, amount, delivery_fee, status, created_at, seller_phone, buyer_phone, vendor_address, buyer_address")
-        .or(
-          `buyer_phone.ilike.%${query}%,seller_phone.ilike.%${query}%,vendor_address.ilike.%${query}%,buyer_address.ilike.%${query}%`
-        )
-        .order("created_at", { ascending: false })
-        .limit(30);
+      const tokenMatch = query.match(/sellerToken=([a-f0-9]{64})/i);
+      const bareHexMatch = !query.includes("/order/") ? query.match(/^([a-f0-9]{64})$/i) : null;
+      const sellerToken = (tokenMatch?.[1] || bareHexMatch?.[1] || "").toLowerCase();
 
-      if (error) {
-        throw new Error(error.message);
-      }
+      if (sellerToken) {
+        const sellerRes = await fetch(`/api/seller?token=${encodeURIComponent(sellerToken)}`, {
+          cache: "no-store",
+        });
+        if (!sellerRes.ok) {
+          setSyncError("Invalid seller token or Device Sync Link.");
+          return;
+        }
+        const sellerData = (await sellerRes.json()) as {
+          seller?: { store_name: string; social_handle?: string | null; payout_address: string };
+        };
+        if (sellerData.seller) {
+          saveSellerProfile({
+            store_name: sellerData.seller.store_name,
+            phone: "",
+            social_handle: sellerData.seller.social_handle ?? "",
+            payout_address: sellerData.seller.payout_address,
+            seller_secret_token: sellerToken,
+          });
+        }
 
-      if (!data || data.length === 0) {
-        setSyncResult("No orders found matching that identifier.");
-        return;
-      }
+        const ordersRes = await fetch("/api/seller/orders", {
+          headers: { "x-seller-token": sellerToken },
+          cache: "no-store",
+        });
+        const ordersData = (await ordersRes.json().catch(() => ({}))) as {
+          success?: boolean;
+          orders?: Array<{
+            id: string;
+            item_title: string;
+            amount: number;
+            delivery_fee?: number;
+            status: string;
+            created_at: string;
+            vendor_address?: string;
+          }>;
+        };
 
-      const importedDeals: DealRecord[] = (data as Array<{
-        id: string;
-        item_title: string;
-        amount: number;
-        delivery_fee?: number;
-        status: string;
-        created_at: string;
-        seller_phone?: string;
-        buyer_phone?: string;
-        vendor_address?: string;
-        buyer_address?: string;
-      }>).map((ord) => {
-        const isSellerMatch = Boolean(
-          (ord.seller_phone && ord.seller_phone.includes(query)) ||
-          (ord.vendor_address && ord.vendor_address.toLowerCase() === query.toLowerCase())
-        );
-
-        return {
+        const imported: DealRecord[] = (ordersData.orders || []).map((ord) => ({
           id: ord.id,
           item_title: ord.item_title,
           amount: Number(ord.amount),
           delivery_fee: Number(ord.delivery_fee || 0),
-          role: isSellerMatch ? "seller" : "buyer",
+          role: "seller",
           status: ord.status,
           created_at: ord.created_at,
           vendor_address: ord.vendor_address,
-        };
-      });
+        }));
 
-      mergeRecentDeals(importedDeals);
+        mergeRecentDeals(imported);
+        setDeals(getRecentDeals());
+        setSyncResult(
+          imported.length > 0
+            ? `Synced seller profile and ${imported.length} orders to this device!`
+            : "Seller profile synced! No orders found yet."
+        );
+        setSyncQuery("");
+        return;
+      }
+
+      const orderIdMatch = query.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+      const buyerHexMatch = query.match(/(?:buyer=|#)([a-f0-9]{64})/i);
+      const sellerKeyMatch = query.match(/[?&]key=([^&#]+)/i);
+      if (!orderIdMatch) {
+        setSyncError("Paste a Seller Device Sync Link (?sellerToken=...), a 64-character seller token, or an Order Tracking / Release Link.");
+        return;
+      }
+
+      const orderId = orderIdMatch[1].toLowerCase();
+      const headers: Record<string, string> = {};
+      if (buyerHexMatch?.[1]) {
+        const cleanBuyer = buyerHexMatch[1].toLowerCase();
+        saveBuyerOrderToken(orderId, cleanBuyer);
+        headers["x-buyer-token"] = cleanBuyer;
+      }
+      if (sellerKeyMatch?.[1]) {
+        headers["x-seller-key"] = decodeURIComponent(sellerKeyMatch[1]);
+      }
+
+      const orderRes = await fetch(`/api/orders/${encodeURIComponent(orderId)}`, {
+        headers,
+        cache: "no-store",
+      });
+      if (!orderRes.ok) {
+        setSyncResult("Order not found for that link.");
+        return;
+      }
+      const orderData = (await orderRes.json()) as {
+        role?: "buyer" | "seller" | "public";
+        order?: {
+          id: string;
+          item_title: string;
+          amount: number;
+          delivery_fee?: number;
+          status: string;
+          created_at: string;
+          vendor_address?: string;
+        };
+      };
+      if (!orderData.order) {
+        setSyncResult("Order not found for that link.");
+        return;
+      }
+
+      mergeRecentDeals([
+        {
+          id: orderData.order.id,
+          item_title: orderData.order.item_title,
+          amount: Number(orderData.order.amount),
+          delivery_fee: Number(orderData.order.delivery_fee || 0),
+          role: orderData.role === "seller" ? "seller" : "buyer",
+          status: orderData.order.status,
+          created_at: orderData.order.created_at,
+          vendor_address: orderData.order.vendor_address,
+          ...(sellerKeyMatch?.[1] ? { sellerKey: decodeURIComponent(sellerKeyMatch[1]) } : {}),
+        },
+      ]);
       setDeals(getRecentDeals());
-      setSyncResult(`Successfully synced ${importedDeals.length} orders to this device!`);
+      setSyncResult("Restored order to this device!");
       setSyncQuery("");
     } catch (err) {
       setSyncError(err instanceof Error ? err.message : "Sync lookup failed.");
@@ -250,15 +323,15 @@ export function RecentDeals({ onOpenSellerDashboard }: RecentDealsProps) {
             </div>
 
             <p className="text-xs text-slate-400 leading-relaxed">
-              Enter your WhatsApp Phone Number or Zcash Address used on your other device to pull all
-              active and past escrow orders into this browser.
+              Paste your Seller Device Sync Link (<code className="text-amber-300">?sellerToken=...</code>),
+              64-character seller token, or a Buyer Release / Order Tracking Link to restore orders onto this browser.
             </p>
 
             <form onSubmit={handleSync} className="mt-4 space-y-3.5">
               <input
                 value={syncQuery}
                 onChange={(e) => setSyncQuery(e.target.value)}
-                placeholder="Phone or Zcash address (e.g. +234...)"
+                placeholder="Paste sync link, release link, or 64-char token"
                 className={`${inputClass} font-mono text-xs sm:text-sm`}
               />
 

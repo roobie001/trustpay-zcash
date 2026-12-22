@@ -15,7 +15,7 @@ import {
   Truck,
   Wallet,
 } from "lucide-react";
-import { supabase, type EscrowOrder } from "@/lib/supabase";
+import type { EscrowOrder } from "@/lib/supabase";
 import { formatZec, explorerTxUrl } from "@/lib/zcash";
 import { formatZecEquivalents, getZecRates, type ZecRates } from "@/lib/format";
 import { DEFAULT_DIAL_CODE, toE164 } from "@/lib/phone";
@@ -66,34 +66,10 @@ export function PayClient({ initialOrder }: PayClientProps) {
     void getZecRates().then(setRates);
   }, []);
 
-  // Realtime subscription and fallback polling for instant deposit confirmations
+  // SSE stream + polling fallback for live confirmation / reorg / expiry sync
   useEffect(() => {
     let active = true;
 
-    const channel = supabase
-      .channel(`escrow_orders:pay:${order.id}`)
-      .on(
-        "postgres_changes",
-        { event: "UPDATE", schema: "public", table: "escrow_orders", filter: `id=eq.${order.id}` },
-        (payload) => {
-          if (!active) return;
-          const updated = payload.new as EscrowOrder;
-          setOrder(updated);
-          if (
-            updated.status === "HELD_IN_ESCROW" ||
-            updated.status === "DISPATCHED" ||
-            updated.status === "FUNDS_RELEASED"
-          ) {
-            setTxid(updated.deposit_txid || updated.fund_txid || "confirmed");
-            setCheckoutOpen(false);
-            setAwaitingConfirmation(false);
-            setToastVerified(true);
-          }
-        }
-      )
-      .subscribe();
-
-    // Fast fallback polling every 5 seconds + SSE stream for live confirmation / reorg / expiry sync
     let eventSource: EventSource | null = null;
     if (typeof window !== "undefined" && "EventSource" in window) {
       eventSource = new EventSource(`/api/orders/${encodeURIComponent(order.id)}/events`);
@@ -215,7 +191,6 @@ export function PayClient({ initialOrder }: PayClientProps) {
     return () => {
       active = false;
       if (eventSource) eventSource.close();
-      void supabase.removeChannel(channel);
       window.clearInterval(interval);
     };
   }, [order.id]);

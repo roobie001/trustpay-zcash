@@ -1,6 +1,6 @@
 "use client";
 
-import { use, useEffect, useState } from "react";
+import { use, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import {
@@ -24,7 +24,7 @@ import {
   Wallet,
   X,
 } from "lucide-react";
-import { supabase, type EscrowOrder } from "@/lib/supabase";
+import type { EscrowOrder } from "@/lib/supabase";
 import {
   explorerTxUrl,
   formatZec,
@@ -35,6 +35,7 @@ import { formatZecEquivalents, getZecRates, type ZecRates } from "@/lib/format";
 import {
   getRecentDeals,
   getSavedBuyerOrderToken,
+  getSavedSellerProfile,
   parseOrderMetadata,
   saveBuyerOrderToken,
   updateDealStatus,
@@ -97,6 +98,10 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
 
   // Rates
   const [rates, setRates] = useState<ZecRates | null>(null);
+  const authContextRef = useRef({ buyerToken: null as string | null, activeSellerKey: null as string | null, urlKey: null as string | null });
+  useEffect(() => {
+    authContextRef.current = { buyerToken, activeSellerKey, urlKey };
+  }, [buyerToken, activeSellerKey, urlKey]);
 
   useEffect(() => {
     void getZecRates().then(setRates);
@@ -148,22 +153,45 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
     };
   }, [id, searchParams]);
 
-  // Hydrate order and verify seller credentials
+  // Hydrate order via server API and verify seller credentials
   useEffect(() => {
     let active = true;
 
-    // 1. Fetch order
+    function buildOrderReadHeaders(): Record<string, string> {
+      const headers: Record<string, string> = {};
+      const activeBuyer = buyerToken || getSavedBuyerOrderToken(id);
+      if (activeBuyer) {
+        headers["x-buyer-token"] = activeBuyer;
+      }
+      const localDeals = getRecentDeals();
+      const dealSellerKey = localDeals.find((d) => d.id === id)?.sellerKey;
+      const sellerKey = activeSellerKey || urlKey || dealSellerKey;
+      if (sellerKey) {
+        headers["x-seller-key"] = sellerKey;
+      }
+      const sellerProfileToken = getSavedSellerProfile()?.seller_secret_token;
+      if (sellerProfileToken) {
+        headers["x-seller-token"] = sellerProfileToken;
+      }
+      return headers;
+    }
+
+    // 1. Fetch order through authenticated server API route
     async function fetchOrder() {
       try {
-        const { data, error } = await supabase
-          .from("escrow_orders")
-          .select("*")
-          .eq("id", id)
-          .maybeSingle();
-
+        const res = await fetch(`/api/orders/${encodeURIComponent(id)}?ts=${Date.now()}`, {
+          cache: "no-store",
+          headers: buildOrderReadHeaders(),
+        });
         if (!active) return;
-        if (data && !error) {
-          setOrder(data);
+        if (!res.ok) {
+          setNotFound(true);
+          return;
+        }
+        const data = (await res.json()) as { success?: boolean; order?: EscrowOrder };
+        if (!active) return;
+        if (data?.success && data.order) {
+          setOrder(data.order);
         } else {
           setNotFound(true);
         }
@@ -215,26 +243,10 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
 
     void checkSellerAuth();
 
-    // 3. Subscribe to Realtime Postgres updates for instant order sync
-    const channel = supabase
-      .channel(`escrow_orders:${id}`)
-      .on(
-        "postgres_changes",
-        { event: "UPDATE", schema: "public", table: "escrow_orders", filter: `id=eq.${id}` },
-        (payload) => {
-          if (!active) return;
-          const updated = payload.new as EscrowOrder;
-          setOrder(updated);
-          updateDealStatus(id, updated.status, updated.release_txid ?? undefined);
-        }
-      )
-      .subscribe();
-
     return () => {
       active = false;
-      void supabase.removeChannel(channel);
     };
-  }, [id, urlKey]);
+  }, [id, urlKey, buyerToken, activeSellerKey]);
 
   // SSE live updates + Status polling fallback for fast synchronization
   useEffect(() => {
@@ -260,20 +272,20 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
           setOrder((current) =>
             current
               ? {
-                  ...current,
-                  status: snap.status!,
-                  payment_status: snap.paymentStatus ?? current.payment_status,
-                  deposit_txid: snap.depositTxid ?? current.deposit_txid,
-                  fund_txid: snap.depositTxid ?? current.fund_txid,
-                  release_txid: snap.releaseTxid ?? current.release_txid,
-                  confirmations: snap.confirmations ?? current.confirmations,
-                  verified_amount_zatoshis:
-                    snap.verifiedAmountZatoshis ?? current.verified_amount_zatoshis,
-                  expected_amount_zatoshis:
-                    snap.expectedAmountZatoshis ?? current.expected_amount_zatoshis,
-                  block_height: snap.blockHeight ?? current.block_height,
-                  reorg_count: snap.reorgCount ?? current.reorg_count,
-                }
+                ...current,
+                status: snap.status!,
+                payment_status: snap.paymentStatus ?? current.payment_status,
+                deposit_txid: snap.depositTxid ?? current.deposit_txid,
+                fund_txid: snap.depositTxid ?? current.fund_txid,
+                release_txid: snap.releaseTxid ?? current.release_txid,
+                confirmations: snap.confirmations ?? current.confirmations,
+                verified_amount_zatoshis:
+                  snap.verifiedAmountZatoshis ?? current.verified_amount_zatoshis,
+                expected_amount_zatoshis:
+                  snap.expectedAmountZatoshis ?? current.expected_amount_zatoshis,
+                block_height: snap.blockHeight ?? current.block_height,
+                reorg_count: snap.reorgCount ?? current.reorg_count,
+              }
               : current
           );
           updateDealStatus(id, snap.status, snap.releaseTxid ?? undefined);
@@ -285,9 +297,20 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
 
     async function refreshStatus() {
       try {
+        const ctx = authContextRef.current;
+        const statusHeaders: Record<string, string> = { "cache-control": "no-cache" };
+        const activeBuyer = ctx.buyerToken || getSavedBuyerOrderToken(id);
+        if (activeBuyer) statusHeaders["x-buyer-token"] = activeBuyer;
+        const localDeals = getRecentDeals();
+        const dealSellerKey = localDeals.find((d) => d.id === id)?.sellerKey;
+        const sellerKey = ctx.activeSellerKey || ctx.urlKey || dealSellerKey;
+        if (sellerKey) statusHeaders["x-seller-key"] = sellerKey;
+        const sellerProfileToken = getSavedSellerProfile()?.seller_secret_token;
+        if (sellerProfileToken) statusHeaders["x-seller-token"] = sellerProfileToken;
+
         const response = await fetch(`/api/orders/${encodeURIComponent(id)}/status?ts=${Date.now()}`, {
           cache: "no-store",
-          headers: { "cache-control": "no-cache" },
+          headers: statusHeaders,
         });
         if (!response.ok) return;
         const data = (await response.json()) as {
@@ -483,9 +506,9 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
         setOrder((current) =>
           current
             ? {
-                ...current,
-                payment_status: data.paymentStatus ?? "RELEASE_PENDING",
-              }
+              ...current,
+              payment_status: data.paymentStatus ?? "RELEASE_PENDING",
+            }
             : current
         );
         return;
@@ -499,11 +522,11 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
       setOrder((current) =>
         current
           ? {
-              ...current,
-              status: "FUNDS_RELEASED",
-              release_txid: finalTxid ?? current.release_txid,
-              delivery_notes: data.delivery_notes ?? current.delivery_notes,
-            }
+            ...current,
+            status: "FUNDS_RELEASED",
+            release_txid: finalTxid ?? current.release_txid,
+            delivery_notes: data.delivery_notes ?? current.delivery_notes,
+          }
           : current
       );
       if (finalTxid) {
@@ -541,7 +564,7 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
       if (response.status === 202 || data.syncing || data.status === "syncing") {
         setManualError(
           data.message ||
-            "Shielded relayer is syncing latest Zcash blocks, retrying automatically..."
+          "Shielded relayer is syncing latest Zcash blocks, retrying automatically..."
         );
         return;
       }
@@ -637,8 +660,8 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
     metadata.network === "testnet"
       ? true
       : metadata.network === "mainnet"
-      ? false
-      : isTestnetZcashAddress(order.escrow_vault_address || order.vendor_address || "");
+        ? false
+        : isTestnetZcashAddress(order.escrow_vault_address || order.vendor_address || "");
   const depositTxid = order.deposit_txid || order.fund_txid;
   const payoutExplorerHref = order.release_txid
     ? metadata.payout_explorer_url || explorerTxUrl(order.release_txid, isTestnet)
