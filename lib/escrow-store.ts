@@ -501,11 +501,12 @@ export async function authorizeOrderActor(
   if (creds.sellerToken && creds.sellerToken.trim() && order.seller_id) {
     const { data: seller, error } = await admin
       .from("sellers")
-      .select("id, seller_secret_token")
+      .select("id, seller_token_hash")
       .eq("id", order.seller_id)
       .maybeSingle();
-    if (!error && seller?.seller_secret_token) {
-      if (timingSafeStringMatch(creds.sellerToken.trim(), seller.seller_secret_token)) {
+    if (!error && seller?.seller_token_hash) {
+      const candidateHash = hashCapabilityToken(creds.sellerToken.trim().toLowerCase());
+      if (timingSafeStringMatch(candidateHash, seller.seller_token_hash)) {
         return { authorized: true, role: "seller" };
       }
     }

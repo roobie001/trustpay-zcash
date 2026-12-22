@@ -4,7 +4,8 @@ create extension if not exists "pgcrypto";
 -- Sellers / Merchants Table
 create table if not exists sellers (
   id uuid primary key default gen_random_uuid(),
-  seller_secret_token text not null unique,
+  seller_secret_token text,
+  seller_token_hash text unique,
   store_name text not null,
   social_handle text,
   payout_address text not null,

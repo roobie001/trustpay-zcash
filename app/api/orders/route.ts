@@ -14,6 +14,8 @@ import {
   generateCapabilityToken,
   getDefaultPaymentExpiresAt,
   getDefaultRequiredConfirmations,
+  hashCapabilityToken,
+  timingSafeStringMatch,
 } from "@/lib/escrow-store";
 import { deriveOrderAddressDetailed } from "@/lib/zcash-verifier";
 
@@ -134,12 +136,19 @@ export async function POST(request: NextRequest) {
         { status: 400 }
       );
     }
+    const cleanSellerToken = seller_secret_token.trim().toLowerCase();
+    const sellerTokenHash = hashCapabilityToken(cleanSellerToken);
     const { data: seller } = await admin
       .from("sellers")
-      .select("id, store_name, payout_address")
-      .eq("seller_secret_token", seller_secret_token)
+      .select("id, store_name, payout_address, seller_token_hash")
+      .eq("seller_token_hash", sellerTokenHash)
       .maybeSingle();
-    if (!seller || (seller_id && seller.id !== seller_id)) {
+    if (
+      !seller ||
+      !seller.seller_token_hash ||
+      !timingSafeStringMatch(sellerTokenHash, seller.seller_token_hash) ||
+      (seller_id && seller.id !== seller_id)
+    ) {
       return NextResponse.json(
         { success: false, error: "Seller profile not found. Sync the profile and try again." },
         { status: 403 }

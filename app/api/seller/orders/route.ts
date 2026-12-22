@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { hashCapabilityToken, timingSafeStringMatch } from "@/lib/escrow-store";
 import { syncRecentPendingOrders } from "@/lib/payment-verifier";
 import { mergeOrderMetadata, parseOrderMetadata } from "@/lib/storage";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
@@ -24,13 +25,19 @@ export async function GET(req: NextRequest) {
     }
 
     const admin = getSupabaseAdmin();
+    const tokenHash = hashCapabilityToken(sellerToken.toLowerCase());
     const { data: sellerRow, error: sellerErr } = await admin
       .from("sellers")
-      .select("id, payout_address")
-      .eq("seller_secret_token", sellerToken)
+      .select("id, payout_address, seller_token_hash")
+      .eq("seller_token_hash", tokenHash)
       .maybeSingle();
 
-    if (sellerErr || !sellerRow) {
+    if (
+      sellerErr ||
+      !sellerRow ||
+      !sellerRow.seller_token_hash ||
+      !timingSafeStringMatch(tokenHash, sellerRow.seller_token_hash)
+    ) {
       return NextResponse.json(
         { success: false, error: "Invalid seller authentication token." },
         { status: 401 }

@@ -46,6 +46,7 @@ function truncateAddress(address: string) {
 
 export function CreateEscrowModal({ open, onClose }: Props) {
   const [seller, setSeller] = useState<Seller | null>(null);
+  const [sellerTokenState, setSellerTokenState] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -107,7 +108,9 @@ export function CreateEscrowModal({ open, onClose }: Props) {
         if (response.ok) {
           const data = (await response.json()) as { seller: Seller };
           if (active && data.seller) {
+            const cleanToken = token.trim().toLowerCase();
             setSeller(data.seller);
+            setSellerTokenState(cleanToken);
             setStoreName(data.seller.store_name);
             setSocialHandle(data.seller.social_handle ?? "");
             setPayoutAddress(data.seller.payout_address);
@@ -117,7 +120,7 @@ export function CreateEscrowModal({ open, onClose }: Props) {
               phone: savedProfile?.phone || "",
               social_handle: data.seller.social_handle ?? "",
               payout_address: data.seller.payout_address,
-              seller_secret_token: data.seller.seller_secret_token,
+              seller_secret_token: cleanToken,
             });
 
             if (url.searchParams.has("sellerToken")) {
@@ -157,27 +160,39 @@ export function CreateEscrowModal({ open, onClose }: Props) {
 
     setSaving(true);
     try {
+      const existingToken =
+        sellerTokenState ??
+        getSavedSellerProfile()?.seller_secret_token ??
+        localStorage.getItem(TOKEN_KEY) ??
+        undefined;
       const response = await fetch("/api/seller", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          seller_secret_token:
-            seller?.seller_secret_token ?? localStorage.getItem(TOKEN_KEY) ?? undefined,
+          seller_secret_token: existingToken,
           store_name: storeName.trim(),
           social_handle: socialHandle.trim() || phone || null,
           payout_address: payoutAddress.trim(),
         }),
       });
-      const data = (await response.json()) as { seller?: Seller; error?: string };
+      const data = (await response.json()) as {
+        seller?: Seller;
+        issuedToken?: string;
+        error?: string;
+      };
       if (!response.ok || !data.seller) throw new Error(data.error ?? "Failed to save profile.");
 
+      const resolvedToken = data.issuedToken ?? existingToken;
       setSeller(data.seller);
+      if (resolvedToken) {
+        setSellerTokenState(resolvedToken);
+      }
       const profileData: SellerProfile = {
         store_name: data.seller.store_name,
         phone,
         social_handle: data.seller.social_handle ?? "",
         payout_address: data.seller.payout_address,
-        seller_secret_token: data.seller.seller_secret_token,
+        seller_secret_token: resolvedToken,
       };
       saveSellerProfile(profileData);
       setEditing(false);
@@ -191,7 +206,11 @@ export function CreateEscrowModal({ open, onClose }: Props) {
   async function createOrder(event: FormEvent) {
     event.preventDefault();
     setError(null);
-    const sellerToken = seller?.seller_secret_token ?? localStorage.getItem(TOKEN_KEY) ?? "";
+    const sellerToken =
+      sellerTokenState ??
+      getSavedSellerProfile()?.seller_secret_token ??
+      localStorage.getItem(TOKEN_KEY) ??
+      "";
     const amountZec = Number.parseFloat(itemPrice);
     const feeZec = Number.parseFloat(deliveryFee) || 0;
 
@@ -322,9 +341,10 @@ export function CreateEscrowModal({ open, onClose }: Props) {
   if (!open) return null;
 
   const profileReady = Boolean(seller) && !editing;
-  const syncLink = seller
-    ? `${window.location.origin}/?sellerToken=${seller.seller_secret_token}`
-    : "";
+  const syncLink =
+    seller && sellerTokenState
+      ? `${window.location.origin}/?sellerToken=${sellerTokenState}`
+      : "";
 
   const calculatedTotal =
     (Number.parseFloat(itemPrice) || 0) + (Number.parseFloat(deliveryFee) || 0);

@@ -1,5 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
+import { hashCapabilityToken } from "@/lib/escrow-store";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
 
 export const runtime = "nodejs";
@@ -51,11 +52,12 @@ export async function GET(
       if (order?.seller_id) {
         const { data: seller } = await admin
           .from("sellers")
-          .select("seller_secret_token")
+          .select("seller_token_hash")
           .eq("id", order.seller_id)
           .maybeSingle();
 
-        if (seller && safeEqual(token, seller.seller_secret_token)) {
+        const tokenHash = hashCapabilityToken(token.trim().toLowerCase());
+        if (seller?.seller_token_hash && safeEqual(tokenHash, seller.seller_token_hash)) {
           return NextResponse.json({ isSeller: true, method: "token" });
         }
       }
