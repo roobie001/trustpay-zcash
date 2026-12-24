@@ -12,6 +12,11 @@ create table if not exists sellers (
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
+alter table sellers add column if not exists seller_token_hash text;
+alter table sellers alter column seller_secret_token drop not null;
+create unique index if not exists idx_sellers_token_hash
+  on sellers (seller_token_hash)
+  where seller_token_hash is not null;
 
 -- Escrow Orders Table
 create table if not exists escrow_orders (
@@ -67,14 +72,8 @@ create table if not exists escrow_orders (
 
 create index if not exists idx_escrow_orders_created_at on escrow_orders (created_at desc);
 create index if not exists idx_escrow_orders_status on escrow_orders (status);
-create index if not exists idx_escrow_orders_payment_status on escrow_orders (payment_status);
-create index if not exists idx_escrow_orders_seller_id on escrow_orders (seller_id);
-create index if not exists idx_escrow_orders_deposit_txid on escrow_orders (deposit_txid);
-create unique index if not exists idx_escrow_orders_receiving_address
-  on escrow_orders (receiving_address)
-  where receiving_address is not null;
 
--- Migration safety for existing databases
+-- Migration safety for existing databases (add columns BEFORE creating indexes on them)
 alter table escrow_orders add column if not exists seller_id uuid references sellers(id) on delete set null;
 alter table escrow_orders add column if not exists deposit_txid text;
 alter table escrow_orders add column if not exists payout_lock_at timestamptz;
@@ -96,6 +95,13 @@ alter table escrow_orders add column if not exists payment_expires_at timestampt
 alter table escrow_orders add column if not exists block_height bigint;
 alter table escrow_orders add column if not exists reorg_count integer not null default 0;
 alter table escrow_orders add column if not exists last_payment_event_at timestamptz;
+
+create index if not exists idx_escrow_orders_payment_status on escrow_orders (payment_status);
+create index if not exists idx_escrow_orders_seller_id on escrow_orders (seller_id);
+create index if not exists idx_escrow_orders_deposit_txid on escrow_orders (deposit_txid);
+create unique index if not exists idx_escrow_orders_receiving_address
+  on escrow_orders (receiving_address)
+  where receiving_address is not null;
 
 -- Server-side order secrets & buyer capability token hashes (not readable via public anon key)
 create table if not exists escrow_order_secrets (
