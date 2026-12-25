@@ -31,36 +31,58 @@ export async function GET(request: NextRequest) {
   }
 
   const tokenHash = hashCapabilityToken(token.toLowerCase());
-  const { data, error } = await getSupabaseAdmin()
-    .from("sellers")
-    .select(
-      "id, store_name, social_handle, payout_address, seller_token_hash, created_at, updated_at"
-    )
-    .eq("seller_token_hash", tokenHash)
-    .maybeSingle();
+  try {
+    const { data, error } = await getSupabaseAdmin()
+      .from("sellers")
+      .select(
+        "id, store_name, social_handle, payout_address, seller_token_hash, created_at, updated_at"
+      )
+      .eq("seller_token_hash", tokenHash)
+      .maybeSingle();
 
-  if (
-    error ||
-    !data ||
-    !data.seller_token_hash ||
-    !timingSafeStringMatch(tokenHash, data.seller_token_hash)
-  ) {
+    if (error) {
+      console.error("[seller] profile lookup failed:", {
+        code: error.code,
+        message: error.message,
+        details: error.details,
+      });
+      return NextResponse.json(
+        { success: false, error: error.message || "Failed to look up seller profile." },
+        { status: 500 }
+      );
+    }
+
+    if (
+      !data ||
+      !data.seller_token_hash ||
+      !timingSafeStringMatch(tokenHash, data.seller_token_hash)
+    ) {
+      return NextResponse.json(
+        { success: false, error: "Seller profile not found." },
+        { status: 404 }
+      );
+    }
+
+    const safeSeller = {
+      id: data.id,
+      store_name: data.store_name,
+      social_handle: data.social_handle,
+      payout_address: data.payout_address,
+      created_at: data.created_at,
+      updated_at: data.updated_at,
+    };
+
+    return NextResponse.json({ success: true, seller: safeSeller });
+  } catch (err) {
+    console.error("[seller] profile GET configuration/network failure:", err);
     return NextResponse.json(
-      { success: false, error: "Seller profile not found." },
-      { status: 404 }
+      {
+        success: false,
+        error: err instanceof Error ? err.message : "Failed to fetch seller profile.",
+      },
+      { status: 500 }
     );
   }
-
-  const safeSeller = {
-    id: data.id,
-    store_name: data.store_name,
-    social_handle: data.social_handle,
-    payout_address: data.payout_address,
-    created_at: data.created_at,
-    updated_at: data.updated_at,
-  };
-
-  return NextResponse.json({ success: true, seller: safeSeller });
 }
 
 export async function POST(request: NextRequest) {
@@ -104,8 +126,19 @@ export async function POST(request: NextRequest) {
         .eq("seller_token_hash", tokenHash)
         .maybeSingle();
 
+      if (lookupErr) {
+        console.error("[seller] profile lookup failed:", {
+          code: lookupErr.code,
+          message: lookupErr.message,
+          details: lookupErr.details,
+        });
+        return NextResponse.json(
+          { success: false, error: lookupErr.message || "Failed to look up seller profile." },
+          { status: 500 }
+        );
+      }
+
       if (
-        lookupErr ||
         !existing ||
         !existing.seller_token_hash ||
         !timingSafeStringMatch(tokenHash, existing.seller_token_hash)

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import {
   ArrowRight,
@@ -32,8 +32,15 @@ interface RecentDealsProps {
 }
 
 export function RecentDeals({ onOpenSellerDashboard }: RecentDealsProps) {
-  const [deals, setDeals] = useState<DealRecord[]>(() => getRecentDeals());
+  const [deals, setDeals] = useState<DealRecord[]>([]);
   const [syncModalOpen, setSyncModalOpen] = useState(false);
+
+  useEffect(() => {
+    const id = window.setTimeout(() => {
+      setDeals(getRecentDeals());
+    }, 0);
+    return () => window.clearTimeout(id);
+  }, []);
   const [syncQuery, setSyncQuery] = useState("");
   const [syncing, setSyncing] = useState(false);
   const [syncResult, setSyncResult] = useState<string | null>(null);
