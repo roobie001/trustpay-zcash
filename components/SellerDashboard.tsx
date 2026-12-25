@@ -87,6 +87,14 @@ export function SellerDashboard({ open, onClose, initialLookup }: SellerDashboar
       });
       if (!apiRes.ok) {
         if (apiRes.status === 401) {
+          window.localStorage.removeItem("trustpay_seller_token");
+          if (profile) {
+            const { saveSellerProfile } = await import("@/lib/storage");
+            const nextProf = { ...profile };
+            delete nextProf.seller_secret_token;
+            saveSellerProfile(nextProf);
+            setProfile(nextProf);
+          }
           setOrders([]);
         }
         return;

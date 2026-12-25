@@ -127,6 +127,17 @@ export function CreateEscrowModal({ open, onClose }: Props) {
               window.history.replaceState({}, "", window.location.pathname);
             }
           }
+        } else if (response.status === 404 || response.status === 400) {
+          localStorage.removeItem(TOKEN_KEY);
+          if (savedProfile?.seller_secret_token) {
+            const cleaned = { ...savedProfile };
+            delete cleaned.seller_secret_token;
+            saveSellerProfile(cleaned);
+          }
+          if (active) {
+            setSeller(null);
+            setSellerTokenState(null);
+          }
         }
       } catch {
         // Continue with local profile
@@ -160,21 +171,29 @@ export function CreateEscrowModal({ open, onClose }: Props) {
 
     setSaving(true);
     try {
-      const existingToken =
-        sellerTokenState ??
-        getSavedSellerProfile()?.seller_secret_token ??
-        localStorage.getItem(TOKEN_KEY) ??
-        undefined;
-      const response = await fetch("/api/seller", {
+      const existingToken = seller && sellerTokenState ? sellerTokenState : undefined;
+      const requestBody = {
+        store_name: storeName.trim(),
+        social_handle: socialHandle.trim() || phone || null,
+        payout_address: payoutAddress.trim(),
+      };
+      let response = await fetch("/api/seller", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          seller_secret_token: existingToken,
-          store_name: storeName.trim(),
-          social_handle: socialHandle.trim() || phone || null,
-          payout_address: payoutAddress.trim(),
-        }),
+        body: JSON.stringify(
+          existingToken ? { ...requestBody, seller_secret_token: existingToken } : requestBody
+        ),
       });
+      if (response.status === 401 && existingToken) {
+        localStorage.removeItem(TOKEN_KEY);
+        setSeller(null);
+        setSellerTokenState(null);
+        response = await fetch("/api/seller", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(requestBody),
+        });
+      }
       const data = (await response.json()) as {
         seller?: Seller;
         issuedToken?: string;
