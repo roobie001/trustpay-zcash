@@ -74,6 +74,9 @@ create index if not exists idx_escrow_orders_created_at on escrow_orders (create
 create index if not exists idx_escrow_orders_status on escrow_orders (status);
 
 -- Migration safety for existing databases (add columns BEFORE creating indexes on them)
+alter table escrow_orders add column if not exists vendor_address text;
+alter table escrow_orders add column if not exists buyer_address text;
+alter table escrow_orders alter column seller_phone drop not null;
 alter table escrow_orders add column if not exists seller_id uuid references sellers(id) on delete set null;
 alter table escrow_orders add column if not exists deposit_txid text;
 alter table escrow_orders add column if not exists payout_lock_at timestamptz;

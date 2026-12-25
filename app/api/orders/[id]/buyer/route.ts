@@ -104,8 +104,9 @@ export async function POST(
     .eq("id", id);
 
   if (upErr) {
+    console.error("[orders/buyer] update failed:", upErr);
     return NextResponse.json(
-      { success: false, error: "Failed to save buyer delivery details." },
+      { success: false, error: upErr.message || "Failed to save buyer delivery details." },
       { status: 500 }
     );
   }

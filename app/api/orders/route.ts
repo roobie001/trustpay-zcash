@@ -255,8 +255,13 @@ export async function POST(request: NextRequest) {
     });
   } catch (error) {
     console.error("[orders] server error:", error);
+    const message = error instanceof Error ? error.message : "Failed to create order.";
+    const isConfigError = /Missing Supabase admin env vars|not a service-role key/i.test(message);
     return NextResponse.json(
-      { success: false, error: "Server is not configured to create orders yet." },
+      {
+        success: false,
+        error: isConfigError ? "Server is not configured to create orders yet." : message,
+      },
       { status: 500 }
     );
   }
