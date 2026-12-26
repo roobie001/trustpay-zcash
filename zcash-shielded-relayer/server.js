@@ -4761,7 +4761,96 @@ function checkBearerAuth(req, res, next) {
 }
 
 const app = express();
+const TRUST_PROXY_HOPS = Math.max(
+  0,
+  Number.isFinite(Number(process.env.ZCASH_RELAYER_TRUST_PROXY_HOPS))
+    ? Number(process.env.ZCASH_RELAYER_TRUST_PROXY_HOPS)
+    : 1
+);
+app.set("trust proxy", TRUST_PROXY_HOPS);
 app.use(express.json({ limit: "256kb" }));
+
+const RATE_LIMIT_WINDOW_MS = Math.max(
+  1_000,
+  Number(process.env.ZCASH_RELAYER_RATE_LIMIT_WINDOW_MS || 60_000)
+);
+const GENERAL_RATE_LIMIT_MAX = Math.max(
+  1,
+  Number(process.env.ZCASH_RELAYER_RATE_LIMIT_MAX || 180)
+);
+const RELEASE_RATE_LIMIT_MAX = Math.max(
+  1,
+  Number(process.env.ZCASH_RELAYER_RELEASE_RATE_LIMIT_MAX || 20)
+);
+const RELEASE_ORDER_RATE_LIMIT_MAX = Math.max(
+  1,
+  Number(process.env.ZCASH_RELAYER_RELEASE_ORDER_RATE_LIMIT_MAX || 5)
+);
+
+function getClientIp(req) {
+  // Rely strictly on Express `trust proxy` resolution (`req.ip`) and never
+  // read client-supplied X-Forwarded-For[0] directly.
+  return req.ip || req.socket?.remoteAddress || "unknown";
+}
+
+function createRateLimiter({ windowMs, max, keyPrefix, getKey }) {
+  const buckets = new Map();
+  return function rateLimitMiddleware(req, res, next) {
+    const now = Date.now();
+    if (buckets.size > 10_000) {
+      for (const [k, v] of buckets.entries()) {
+        if (now >= v.resetAt) buckets.delete(k);
+      }
+    }
+    const rawKey = typeof getKey === "function" ? getKey(req) : getClientIp(req);
+    if (!rawKey) return next();
+    const bucketKey = `${keyPrefix}:${rawKey}`;
+    let entry = buckets.get(bucketKey);
+    if (!entry || now >= entry.resetAt) {
+      entry = { count: 0, resetAt: now + windowMs };
+      buckets.set(bucketKey, entry);
+    }
+    entry.count += 1;
+    const remaining = Math.max(0, max - entry.count);
+    res.setHeader("X-RateLimit-Limit", String(max));
+    res.setHeader("X-RateLimit-Remaining", String(remaining));
+    if (entry.count > max) {
+      const retryAfterSec = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+      res.setHeader("Retry-After", String(retryAfterSec));
+      return res.status(429).json({
+        success: false,
+        error: "Rate limit exceeded. Slow down and retry shortly.",
+        retryAfterSeconds: retryAfterSec,
+      });
+    }
+    return next();
+  };
+}
+
+const healthRateLimit = createRateLimiter({
+  windowMs: RATE_LIMIT_WINDOW_MS,
+  max: 120,
+  keyPrefix: "health",
+});
+const generalApiRateLimit = createRateLimiter({
+  windowMs: RATE_LIMIT_WINDOW_MS,
+  max: GENERAL_RATE_LIMIT_MAX,
+  keyPrefix: "api",
+});
+const releaseRateLimit = createRateLimiter({
+  windowMs: RATE_LIMIT_WINDOW_MS,
+  max: RELEASE_RATE_LIMIT_MAX,
+  keyPrefix: "release",
+});
+const releaseOrderRateLimit = createRateLimiter({
+  windowMs: RATE_LIMIT_WINDOW_MS,
+  max: RELEASE_ORDER_RATE_LIMIT_MAX,
+  keyPrefix: "release-order",
+  getKey: (req) => {
+    const raw = req.body?.orderId;
+    return typeof raw === "string" && raw.trim() ? raw.trim().toLowerCase() : null;
+  },
+});
 
 function formatNetworkHealth(cache) {
   const liveDuration =
@@ -4834,7 +4923,7 @@ function formatNetworkHealth(cache) {
 }
 
 // Public minimal liveness/readiness endpoint for Docker HEALTHCHECK (zero sensitive fields)
-app.get("/health", (_req, res) => {
+app.get("/health", healthRateLimit, (_req, res) => {
   const configuredCaches = Object.values(walletCache).filter((c) => c.configured);
   const allSynced =
     configuredCaches.length > 0 && configuredCaches.every((c) => c.synced);
@@ -4853,7 +4942,7 @@ app.get("/health", (_req, res) => {
   });
 });
 
-app.use("/api", checkBearerAuth);
+app.use("/api", checkBearerAuth, generalApiRateLimit);
 
 // Authenticated operator diagnostics endpoint (never reachable before checkBearerAuth)
 app.get("/api/diagnostics", (_req, res) => {
@@ -4986,7 +5075,7 @@ async function handleVaultInfo(req, res) {
 }
 
 app.get("/api/vault-info", handleVaultInfo);
-app.get("/vault-info", checkBearerAuth, handleVaultInfo);
+app.get("/vault-info", checkBearerAuth, generalApiRateLimit, handleVaultInfo);
 
 async function handleRescan(req, res) {
   const { network: rawNetwork, birthday } = req.body || {};
@@ -5019,7 +5108,7 @@ async function handleRescan(req, res) {
 }
 
 app.post("/api/rescan", handleRescan);
-app.post("/rescan", checkBearerAuth, handleRescan);
+app.post("/rescan", checkBearerAuth, generalApiRateLimit, handleRescan);
 
 const ADDRESS_POOL_TARGET = Math.max(0, Number(process.env.ZCASH_ADDRESS_POOL_SIZE ?? 8));
 
@@ -5355,7 +5444,7 @@ async function handleDeriveAddress(req, res) {
 }
 
 app.post("/api/derive-address", handleDeriveAddress);
-app.post("/derive-address", checkBearerAuth, handleDeriveAddress);
+app.post("/derive-address", checkBearerAuth, generalApiRateLimit, handleDeriveAddress);
 
 function handlePaymentEvents(req, res) {
   const network = req.query.network === "mainnet" ? "mainnet" : "testnet";
@@ -5396,7 +5485,7 @@ function handlePaymentEvents(req, res) {
 }
 
 app.get("/api/payments/events", handlePaymentEvents);
-app.get("/payments/events", checkBearerAuth, handlePaymentEvents);
+app.get("/payments/events", checkBearerAuth, generalApiRateLimit, handlePaymentEvents);
 
 // Instant single-TXID read-only verification via gRPC GetTransaction + local note decryption
 // Runs independently of the background sync queue so pasted TXIDs verify immediately (<300ms)
@@ -5668,7 +5757,173 @@ async function handleVerifyDeposit(req, res) {
 }
 
 app.post("/api/verify-deposit", handleVerifyDeposit);
-app.post("/verify-deposit", checkBearerAuth, handleVerifyDeposit);
+app.post("/verify-deposit", checkBearerAuth, generalApiRateLimit, handleVerifyDeposit);
+
+function isReleaseDbVerificationEnabled() {
+  return String(process.env.ZCASH_RELAYER_VERIFY_DB || "").trim().toLowerCase() === "true";
+}
+
+function inferOrderNetworkFromDbRow(row) {
+  if (row?.network === "mainnet" || row?.network === "testnet") {
+    return row.network;
+  }
+  const addr = String(row?.escrow_vault_address || row?.vendor_address || "").trim();
+  if (/^(?:utest1|ztestsapling1|tm|t2)/i.test(addr)) return "testnet";
+  if (/^(?:u1|zs1|t1|t3)/i.test(addr)) return "mainnet";
+  return "testnet";
+}
+
+async function verifyReleaseAgainstDatabase({ network, orderId, toAddress, payoutZats }) {
+  if (!isReleaseDbVerificationEnabled()) {
+    return {
+      verified: false,
+      statusCode: 503,
+      error:
+        "Release refused: ZCASH_RELAYER_VERIFY_DB must be set to 'true' alongside SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.",
+    };
+  }
+
+  const supabaseUrl = (process.env.SUPABASE_URL || "").trim().replace(/\/$/, "");
+  const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
+
+  if (!supabaseUrl || !serviceRoleKey) {
+    return {
+      verified: false,
+      statusCode: 503,
+      error:
+        "Release refused: SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required for release database verification.",
+    };
+  }
+
+  const headers = {
+    apikey: serviceRoleKey,
+    Authorization: `Bearer ${serviceRoleKey}`,
+    Accept: "application/json",
+  };
+
+  let orderRes;
+  try {
+    orderRes = await fetch(
+      `${supabaseUrl}/rest/v1/escrow_orders?id=eq.${encodeURIComponent(orderId)}&select=id,status,payment_status,network,vendor_address,amount,delivery_fee,expected_amount_zatoshis,release_txid,escrow_vault_address&limit=1`,
+      { headers, signal: AbortSignal.timeout(10_000) }
+    );
+  } catch (err) {
+    return {
+      verified: false,
+      statusCode: 503,
+      error: `Failed to reach Supabase for release verification: ${sanitizeErrorMessage(err)}`,
+    };
+  }
+
+  if (!orderRes.ok) {
+    return {
+      verified: false,
+      statusCode: 503,
+      error: `Supabase order verification returned HTTP ${orderRes.status}.`,
+    };
+  }
+
+  const orderRows = await orderRes.json().catch(() => null);
+  const orderRow = Array.isArray(orderRows) ? orderRows[0] : null;
+  if (!orderRow) {
+    return {
+      verified: false,
+      statusCode: 404,
+      error: `Escrow order ${orderId} was not found in database.`,
+    };
+  }
+
+  if (orderRow.release_txid || orderRow.status === "FUNDS_RELEASED") {
+    return {
+      verified: false,
+      statusCode: 409,
+      error: `Escrow order ${orderId} has already been released.`,
+    };
+  }
+
+  if (orderRow.status !== "DISPATCHED") {
+    return {
+      verified: false,
+      statusCode: 409,
+      error: `Escrow order ${orderId} cannot be released in status '${String(orderRow.status)}'.`,
+    };
+  }
+
+  const dbNetwork = inferOrderNetworkFromDbRow(orderRow);
+  if (dbNetwork !== network) {
+    return {
+      verified: false,
+      statusCode: 409,
+      error: `Order ${orderId} belongs to Zcash ${dbNetwork}, not ${network}.`,
+    };
+  }
+
+  if (String(orderRow.vendor_address || "").trim() !== toAddress.trim()) {
+    return {
+      verified: false,
+      statusCode: 403,
+      error: "Release destination does not match the order vendor_address in database.",
+    };
+  }
+
+  const dbExpectedZats =
+    typeof orderRow.expected_amount_zatoshis === "number" &&
+    Number.isSafeInteger(orderRow.expected_amount_zatoshis) &&
+    orderRow.expected_amount_zatoshis > 0
+      ? orderRow.expected_amount_zatoshis
+      : Math.round(Number(orderRow.amount || 0) * 1e8) +
+        (Number(orderRow.delivery_fee || 0) > 0
+          ? Math.round(Number(orderRow.delivery_fee) * 1e8)
+          : 0);
+
+  if (!Number.isSafeInteger(dbExpectedZats) || dbExpectedZats <= 0 || payoutZats !== dbExpectedZats) {
+    return {
+      verified: false,
+      statusCode: 403,
+      error: `Release amount (${payoutZats} zatoshis) does not match database order total (${dbExpectedZats} zatoshis).`,
+    };
+  }
+
+  // Also cross-check payout_releases ledger if migrated
+  try {
+    const prRes = await fetch(
+      `${supabaseUrl}/rest/v1/payout_releases?order_id=eq.${encodeURIComponent(orderId)}&select=status,txid,amount_zatoshis,destination_address&limit=1`,
+      { headers, signal: AbortSignal.timeout(8_000) }
+    );
+    if (prRes.ok) {
+      const prRows = await prRes.json().catch(() => null);
+      const prRow = Array.isArray(prRows) ? prRows[0] : null;
+      if (prRow) {
+        if (
+          prRow.txid ||
+          prRow.status === "BROADCAST" ||
+          prRow.status === "MINED" ||
+          prRow.status === "CONFIRMED"
+        ) {
+          return {
+            verified: false,
+            statusCode: 409,
+            error: `Payout release for order ${orderId} is already broadcast or confirmed.`,
+          };
+        }
+        if (
+          Number(prRow.amount_zatoshis) !== payoutZats ||
+          String(prRow.destination_address || "").trim() !== toAddress.trim()
+        ) {
+          return {
+            verified: false,
+            statusCode: 403,
+            error: "Release payload mismatches locked payout_releases row.",
+          };
+        }
+      }
+    }
+  } catch {
+    // Non-fatal if payout_releases table isn't migrated yet
+  }
+
+  return { verified: true, skipped: false };
+}
 
 async function handleRelease(req, res) {
   const { network: rawNetwork, orderId, idempotencyKey, toAddress, amountZatoshis, memo } = req.body || {};
@@ -5676,6 +5931,11 @@ async function handleRelease(req, res) {
 
   if (!network) {
     return res.status(400).json({ success: false, error: "network must be 'testnet' or 'mainnet'." });
+  }
+
+  const cleanOrderId = typeof orderId === "string" && orderId.trim() ? orderId.trim() : null;
+  if (!cleanOrderId) {
+    return res.status(400).json({ success: false, error: "orderId is required." });
   }
 
   const addrCheck = validateAddressForNetwork(toAddress, network);
@@ -5707,19 +5967,29 @@ async function handleRelease(req, res) {
   }
 
   const recipient = toAddress.trim();
-  const cleanOrderId = typeof orderId === "string" && orderId.trim() ? orderId.trim() : null;
   const cleanIdempotencyKey =
     typeof idempotencyKey === "string" && idempotencyKey.trim()
       ? idempotencyKey.trim()
-      : cleanOrderId
-        ? `order:${cleanOrderId}`
-        : `payout:${recipient}:${payoutZats}`;
+      : `order:${cleanOrderId}`;
   const memoArg =
     addrCheck.shielded && typeof memo === "string" && memo.trim()
       ? memo.trim().slice(0, 500)
       : addrCheck.shielded && cleanOrderId
         ? `TrustPay Escrow Payout (${cleanOrderId})`
         : null;
+
+  const dbCheck = await verifyReleaseAgainstDatabase({
+    network,
+    orderId: cleanOrderId,
+    toAddress: recipient,
+    payoutZats,
+  });
+  if (!dbCheck.verified) {
+    return res.status(dbCheck.statusCode || 403).json({
+      success: false,
+      error: dbCheck.error || "Database verification failed for release.",
+    });
+  }
 
   // Fast pre-queue check: if durable payout ledger already confirmed a broadcast txid, return idempotently
   const preExisting = getPayoutLedgerEntry(network, {
@@ -6009,10 +6279,17 @@ function handleReleaseStatus(req, res) {
   });
 }
 
-app.post("/api/release", handleRelease);
-app.post("/release", checkBearerAuth, handleRelease);
+app.post("/api/release", releaseRateLimit, releaseOrderRateLimit, handleRelease);
+app.post(
+  "/release",
+  checkBearerAuth,
+  generalApiRateLimit,
+  releaseRateLimit,
+  releaseOrderRateLimit,
+  handleRelease
+);
 app.get("/api/release/status", handleReleaseStatus);
-app.get("/release/status", checkBearerAuth, handleReleaseStatus);
+app.get("/release/status", checkBearerAuth, generalApiRateLimit, handleReleaseStatus);
 
 function isMainModule() {
   if (!process.argv[1]) return false;
@@ -6026,6 +6303,11 @@ function isMainModule() {
 if (isMainModule()) {
   const server = app.listen(PORT, "0.0.0.0", () => {
     console.log(`[trustpay-shielded-relayer] listening on port ${PORT}`);
+    const hasSupabaseUrl = Boolean((process.env.SUPABASE_URL || "").trim());
+    const hasServiceKey = Boolean((process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim());
+    console.log(
+      `[trustpay-shielded-relayer] release DB verification: ${isReleaseDbVerificationEnabled() && hasSupabaseUrl && hasServiceKey ? "ENABLED" : "REFUSING RELEASES (set ZCASH_RELAYER_VERIFY_DB=true, SUPABASE_URL, and SUPABASE_SERVICE_ROLE_KEY)"}`
+    );
 
     if (!DATA_DIR_STATE.available) {
       console.error(

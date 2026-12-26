@@ -14,6 +14,8 @@ import {
   generateCapabilityToken,
   getDefaultPaymentExpiresAt,
   getDefaultRequiredConfirmations,
+  hashCapabilityToken,
+  timingSafeStringMatch,
 } from "@/lib/escrow-store";
 import { deriveOrderAddressDetailed } from "@/lib/zcash-verifier";
 
@@ -134,12 +136,19 @@ export async function POST(request: NextRequest) {
         { status: 400 }
       );
     }
+    const cleanSellerToken = seller_secret_token.trim().toLowerCase();
+    const sellerTokenHash = hashCapabilityToken(cleanSellerToken);
     const { data: seller } = await admin
       .from("sellers")
-      .select("id, store_name, payout_address")
-      .eq("seller_secret_token", seller_secret_token)
+      .select("id, store_name, payout_address, seller_token_hash")
+      .eq("seller_token_hash", sellerTokenHash)
       .maybeSingle();
-    if (!seller || (seller_id && seller.id !== seller_id)) {
+    if (
+      !seller ||
+      !seller.seller_token_hash ||
+      !timingSafeStringMatch(sellerTokenHash, seller.seller_token_hash) ||
+      (seller_id && seller.id !== seller_id)
+    ) {
       return NextResponse.json(
         { success: false, error: "Seller profile not found. Sync the profile and try again." },
         { status: 403 }
@@ -204,6 +213,7 @@ export async function POST(request: NextRequest) {
 
     const sellerDashboardKey = randomBytes(32).toString("hex");
     const buyerToken = body.claim_buyer === true ? generateCapabilityToken() : null;
+    const claimSecret = body.claim_buyer === true ? null : generateCapabilityToken();
 
     const { orderId } = await createEscrowOrderTransactional(
       {
@@ -223,6 +233,7 @@ export async function POST(request: NextRequest) {
         network,
         sellerDashboardKey,
         buyerToken,
+        buyerClaimSecret: claimSecret,
         perOrderDerived: Boolean(derivedValid),
       },
       admin
@@ -233,6 +244,7 @@ export async function POST(request: NextRequest) {
       id: orderId,
       sellerKey: sellerDashboardKey,
       ...(buyerToken ? { buyerToken } : {}),
+      ...(claimSecret ? { claimSecret } : {}),
       network,
       escrow_vault_address: receivingAddress,
       receiving_address: receivingAddress,
@@ -243,8 +255,13 @@ export async function POST(request: NextRequest) {
     });
   } catch (error) {
     console.error("[orders] server error:", error);
+    const message = error instanceof Error ? error.message : "Failed to create order.";
+    const isConfigError = /Missing Supabase admin env vars|not a service-role key/i.test(message);
     return NextResponse.json(
-      { success: false, error: "Server is not configured to create orders yet." },
+      {
+        success: false,
+        error: isConfigError ? "Server is not configured to create orders yet." : message,
+      },
       { status: 500 }
     );
   }

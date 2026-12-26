@@ -15,7 +15,7 @@ import {
   Truck,
   Wallet,
 } from "lucide-react";
-import { supabase, type EscrowOrder } from "@/lib/supabase";
+import type { EscrowOrder } from "@/lib/supabase";
 import { formatZec, explorerTxUrl } from "@/lib/zcash";
 import { formatZecEquivalents, getZecRates, type ZecRates } from "@/lib/format";
 import { DEFAULT_DIAL_CODE, toE164 } from "@/lib/phone";
@@ -59,41 +59,58 @@ export function PayClient({ initialOrder }: PayClientProps) {
   const [buyerToken, setBuyerToken] = useState<string | null>(() =>
     getSavedBuyerOrderToken(initialOrder.id)
   );
+  const [claimSecret, setClaimSecret] = useState<string | null>(null);
   const [copiedBuyerLink, setCopiedBuyerLink] = useState(false);
+
+  // Extract and cache per-order #claim=<secret> from URL fragment, then scrub from address bar
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const storageKey = `trustpay_claim_${initialOrder.id}`;
+    const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+    const searchParams = new URLSearchParams(window.location.search);
+    const urlCandidate = (hashParams.get("claim") || searchParams.get("claim") || "").trim();
+    const validClaim = /^[a-f0-9]{64}$/i.test(urlCandidate) ? urlCandidate.toLowerCase() : null;
+    if (validClaim) {
+      try {
+        window.sessionStorage.setItem(storageKey, validClaim);
+      } catch {
+        // Ignore storage errors
+      }
+      if (hashParams.has("claim") || searchParams.has("claim")) {
+        hashParams.delete("claim");
+        searchParams.delete("claim");
+        const nextQuery = searchParams.toString();
+        const nextHash = hashParams.toString();
+        window.history.replaceState(
+          null,
+          "",
+          `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ""}${nextHash ? `#${nextHash}` : ""}`
+        );
+      }
+    }
+    let storedClaim: string | null = validClaim;
+    if (!storedClaim) {
+      try {
+        storedClaim = window.sessionStorage.getItem(storageKey);
+      } catch {
+        storedClaim = null;
+      }
+    }
+    const timer = window.setTimeout(() => {
+      if (storedClaim) setClaimSecret(storedClaim);
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [initialOrder.id]);
 
   // Load live rates
   useEffect(() => {
     void getZecRates().then(setRates);
   }, []);
 
-  // Realtime subscription and fallback polling for instant deposit confirmations
+  // SSE stream + polling fallback for live confirmation / reorg / expiry sync
   useEffect(() => {
     let active = true;
 
-    const channel = supabase
-      .channel(`escrow_orders:pay:${order.id}`)
-      .on(
-        "postgres_changes",
-        { event: "UPDATE", schema: "public", table: "escrow_orders", filter: `id=eq.${order.id}` },
-        (payload) => {
-          if (!active) return;
-          const updated = payload.new as EscrowOrder;
-          setOrder(updated);
-          if (
-            updated.status === "HELD_IN_ESCROW" ||
-            updated.status === "DISPATCHED" ||
-            updated.status === "FUNDS_RELEASED"
-          ) {
-            setTxid(updated.deposit_txid || updated.fund_txid || "confirmed");
-            setCheckoutOpen(false);
-            setAwaitingConfirmation(false);
-            setToastVerified(true);
-          }
-        }
-      )
-      .subscribe();
-
-    // Fast fallback polling every 5 seconds + SSE stream for live confirmation / reorg / expiry sync
     let eventSource: EventSource | null = null;
     if (typeof window !== "undefined" && "EventSource" in window) {
       eventSource = new EventSource(`/api/orders/${encodeURIComponent(order.id)}/events`);
@@ -154,9 +171,13 @@ export function PayClient({ initialOrder }: PayClientProps) {
 
     const interval = window.setInterval(async () => {
       try {
+        const savedBuyerToken = getSavedBuyerOrderToken(order.id);
         const res = await fetch(`/api/orders/${encodeURIComponent(order.id)}/status?ts=${Date.now()}`, {
           cache: "no-store",
-          headers: { "Cache-Control": "no-cache" },
+          headers: {
+            "Cache-Control": "no-cache",
+            ...(savedBuyerToken ? { "x-buyer-token": savedBuyerToken } : {}),
+          },
         });
         if (!res.ok) return;
         const data = (await res.json()) as {
@@ -215,7 +236,6 @@ export function PayClient({ initialOrder }: PayClientProps) {
     return () => {
       active = false;
       if (eventSource) eventSource.close();
-      void supabase.removeChannel(channel);
       window.clearInterval(interval);
     };
   }, [order.id]);
@@ -306,15 +326,27 @@ export function PayClient({ initialOrder }: PayClientProps) {
 
     // Persist buyer details & capability lock strictly through authenticated backend endpoint
     try {
+      let activeClaim = claimSecret;
+      if (!activeClaim && typeof window !== "undefined") {
+        try {
+          activeClaim = window.sessionStorage.getItem(`trustpay_claim_${order.id}`);
+        } catch {
+          activeClaim = null;
+        }
+      }
       const lockRes = await fetch(`/api/orders/${encodeURIComponent(order.id)}/buyer`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          ...(activeClaim ? { "x-claim-secret": activeClaim } : {}),
+        },
         body: JSON.stringify({
           buyer_name: buyerName.trim(),
           buyer_phone: phone,
           doorstep_address: trimmedAddress || undefined,
           landmark: trimmedLandmark || undefined,
           buyerToken: getSavedBuyerOrderToken(order.id),
+          ...(activeClaim ? { claimSecret: activeClaim } : {}),
         }),
       });
       const lockData = (await lockRes.json().catch(() => ({}))) as {

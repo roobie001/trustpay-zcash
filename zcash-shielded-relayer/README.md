@@ -21,6 +21,28 @@ Authorization: Bearer <ZCASH_SHIELDED_RELAYER_TOKEN>
 
 ---
 
+### Security & Database Verification Variables
+
+- `ZCASH_RELAYER_VERIFY_DB=true` — Enables mandatory server-side verification in `POST /api/release` against Supabase (`escrow_orders` must exist, be in `DISPATCHED` status with matching `vendor_address`, `network`, and exact `expected_amount_zatoshis`, and not already released). Requires:
+  - `SUPABASE_URL` (or `NEXT_PUBLIC_SUPABASE_URL`)
+  - `SUPABASE_SERVICE_ROLE_KEY`
+- Rate limiting (in-memory per-IP middleware):
+  - `ZCASH_RELAYER_RATE_LIMIT_WINDOW_MS` (default `60000`)
+  - `ZCASH_RELAYER_RATE_LIMIT_MAX` (default `180` req/window on general endpoints)
+  - `ZCASH_RELAYER_RELEASE_RATE_LIMIT_MAX` (default `20` req/window on `/api/release`)
+
+### Restricting Public Network Access to the Relayer
+
+Because the relayer holds the hot `zingo-wallet.dat` spending keys, do **not** rely solely on Bearer auth in production:
+
+1. **Same-platform Private Networking (if Next.js moves to Railway):** Disable the public Railway domain (`Settings → Networking → Remove Public Domain`) and connect via `<service>.railway.internal:7860` so `/api/*` is unreachable from the internet.
+2. **Vercel -> Railway Hybrid Hosting:** Since Vercel serverless functions cannot reach `.railway.internal` without a mesh VPN:
+   - Place Cloudflare Proxy / Cloudflare Zero Trust (or an edge firewall) in front of the relayer subdomain and require an upstream origin secret header (or mTLS client certificate) injected only by your Next.js server / proxy, **or**
+   - Restrict Vercel outbound traffic through a static egress IP (Vercel Static IPs / Secure Compute) and allowlist only those egress IPs on your reverse proxy / firewall in front of Railway, leaving only `GET /health` accessible for Railway healthchecks.
+3. **Secret Hygiene:** Rotate `ZCASH_SHIELDED_RELAYER_TOKEN` (`openssl rand -hex 32`), keep `TRUSTPAY_WEBHOOK_SECRET` distinct from `ZCASH_SHIELDED_RELAYER_TOKEN`, and never expose relayer URLs via `NEXT_PUBLIC_*`.
+
+---
+
 ## Option A: Deploy to Hugging Face Spaces (Free Docker Hosting, 2 Minutes)
 
 1. Go to [huggingface.co/new-space](https://huggingface.co/new-space).

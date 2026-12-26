@@ -1,6 +1,7 @@
 import { NextRequest } from "next/server";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
 import { getHydratedOrder } from "@/lib/escrow-store";
+import { checkOrderReadAuth } from "@/lib/order-read-auth";
 import {
   reconcilePendingOrderRelease,
   syncObserverEventsToDatabase,
@@ -31,6 +32,8 @@ export async function GET(
     );
   }
 
+  const readRole = await checkOrderReadAuth(request, initial.order, admin);
+  const isAuthorized = readRole === "buyer" || readRole === "seller";
   const encoder = new TextEncoder();
 
   const stream = new ReadableStream<Uint8Array>({
@@ -60,12 +63,16 @@ export async function GET(
           network: hydrated.network,
           receivingAddress: hydrated.receivingAddress,
           addressIndex: hydrated.addressIndex,
-          depositTxid: hydrated.order.deposit_txid ?? hydrated.order.fund_txid ?? null,
-          releaseTxid: hydrated.order.release_txid ?? null,
+          ...(isAuthorized
+            ? {
+                depositTxid: hydrated.order.deposit_txid ?? hydrated.order.fund_txid ?? null,
+                releaseTxid: hydrated.order.release_txid ?? null,
+                verifiedAmountZatoshis: hydrated.verifiedAmountZatoshis,
+              }
+            : {}),
           confirmations: hydrated.order.confirmations ?? 0,
           requiredConfirmations: hydrated.requiredConfirmations,
           expectedAmountZatoshis: hydrated.expectedAmountZatoshis,
-          verifiedAmountZatoshis: hydrated.verifiedAmountZatoshis,
           blockHeight: hydrated.blockHeight,
           reorgCount: hydrated.reorgCount,
           updatedAt: new Date().toISOString(),
@@ -73,10 +80,14 @@ export async function GET(
         const sig = JSON.stringify({
           s: payload.status,
           ps: payload.paymentStatus,
-          dtx: payload.depositTxid,
-          rtx: payload.releaseTxid,
+          ...(isAuthorized
+            ? {
+                dtx: payload.depositTxid,
+                rtx: payload.releaseTxid,
+                v: payload.verifiedAmountZatoshis,
+              }
+            : {}),
           c: payload.confirmations,
-          v: payload.verifiedAmountZatoshis,
           bh: payload.blockHeight,
           rc: payload.reorgCount,
         });

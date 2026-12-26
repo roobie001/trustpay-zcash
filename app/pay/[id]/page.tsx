@@ -1,9 +1,9 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { Home, PackageSearch, RefreshCw } from "lucide-react";
-import type { SupabaseClient } from "@supabase/supabase-js";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
-import { supabase, type EscrowOrder } from "@/lib/supabase";
+import type { EscrowOrder } from "@/lib/supabase";
+import { sanitizeDeliveryNotesForRole } from "@/lib/order-read-auth";
 import { PageShell } from "@/components/page-shell";
 import { primaryButtonClass, secondaryButtonClass } from "@/lib/ui";
 import { PayClient } from "./pay-client";
@@ -21,12 +21,7 @@ async function getOrder(id: string): Promise<EscrowOrder | null> {
   if (!isUuid) return null;
 
   try {
-    let client: SupabaseClient;
-    try {
-      client = getSupabaseAdmin();
-    } catch {
-      client = supabase;
-    }
+    const client = getSupabaseAdmin();
 
     const { data, error } = await client
       .from("escrow_orders")
@@ -41,7 +36,15 @@ async function getOrder(id: string): Promise<EscrowOrder | null> {
       return null;
     }
 
-    return data as EscrowOrder;
+    const row = data as EscrowOrder;
+    return {
+      ...row,
+      seller_phone: "",
+      buyer_name: null,
+      buyer_phone: null,
+      buyer_address: null,
+      delivery_notes: sanitizeDeliveryNotesForRole(row.delivery_notes, "public", row.status),
+    };
   } catch (err) {
     console.error("[PayPage:Server] Failed to fetch order:", err);
     return null;

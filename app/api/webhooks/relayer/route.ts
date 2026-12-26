@@ -9,17 +9,11 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 function getAcceptedWebhookSecrets(): string[] {
-  const candidates = [
-    process.env.TRUSTPAY_WEBHOOK_SECRET,
-    process.env.ZCASH_SHIELDED_RELAYER_TOKEN,
-    process.env.ZCASH_RELAYER_TOKEN,
-  ];
-  const unique = new Set<string>();
-  for (const candidate of candidates) {
-    const trimmed = typeof candidate === "string" ? candidate.trim() : "";
-    if (trimmed) unique.add(trimmed);
-  }
-  return Array.from(unique);
+  const secret =
+    typeof process.env.TRUSTPAY_WEBHOOK_SECRET === "string"
+      ? process.env.TRUSTPAY_WEBHOOK_SECRET.trim()
+      : "";
+  return secret ? [secret] : [];
 }
 
 function isAuthorizedWebhook(
@@ -57,7 +51,11 @@ export async function POST(req: NextRequest) {
     const secrets = getAcceptedWebhookSecrets();
     if (secrets.length === 0) {
       return NextResponse.json(
-        { success: false, error: "Relayer webhook secret is not configured." },
+        {
+          success: false,
+          error:
+            "TRUSTPAY_WEBHOOK_SECRET is not set. Configure TRUSTPAY_WEBHOOK_SECRET to accept relayer webhooks.",
+        },
         { status: 503 }
       );
     }

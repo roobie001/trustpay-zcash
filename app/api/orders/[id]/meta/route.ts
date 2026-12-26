@@ -1,7 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
 import { mergeOrderMetadata, parseOrderMetadata, type OrderMetadata, type DisputeMessage } from "@/lib/storage";
-import { authorizeOrderActor, recordEscrowAuditLog } from "@/lib/escrow-store";
+import {
+  authorizeOrderActor,
+  recordEscrowAuditLog,
+  verifyOrderSellerKey,
+} from "@/lib/escrow-store";
 import type { EscrowOrder } from "@/lib/supabase";
 
 export const runtime = "nodejs";
@@ -62,18 +66,10 @@ export async function POST(
     admin
   );
 
-  // Also check legacy per-order seller dashboard key
-  let hasLegacySellerKey = false;
-  if (!auth.authorized && body.key) {
-    const { data: sec } = await admin
-      .from("escrow_order_secrets")
-      .select("seller_secret_key")
-      .eq("order_id", id)
-      .maybeSingle();
-    if (sec?.seller_secret_key && sec.seller_secret_key === body.key.trim()) {
-      hasLegacySellerKey = true;
-    }
-  }
+  // Also check order-specific seller dashboard key (hashed seller_key_hash with legacy fallback)
+  const candidateSellerKey = request.headers.get("x-seller-key") ?? body.key ?? null;
+  const hasLegacySellerKey =
+    !auth.authorized && (await verifyOrderSellerKey(id, candidateSellerKey, admin));
 
   if (!auth.authorized && !hasLegacySellerKey) {
     return NextResponse.json(
