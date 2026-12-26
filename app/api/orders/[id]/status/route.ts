@@ -1,4 +1,3 @@
-import { timingSafeEqual } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
 import { mergeOrderMetadata, parseOrderMetadata, type DisputeMessage } from "@/lib/storage";
@@ -6,6 +5,7 @@ import {
   authorizeOrderActor,
   getHydratedOrder,
   recordEscrowAuditLog,
+  verifyOrderSellerKey,
 } from "@/lib/escrow-store";
 import { checkOrderReadAuth, sanitizeDeliveryNotesForRole } from "@/lib/order-read-auth";
 import {
@@ -22,13 +22,6 @@ const transitions: Record<string, Set<string>> = {
   DISPATCHED: new Set(["DISPUTED"]),
 };
 const allowed = new Set(["DISPATCHED", "DISPUTED"]);
-
-function matchesSecret(value: unknown, expected: string): boolean {
-  if (typeof value !== "string") return false;
-  const actual = Buffer.from(value, "utf8");
-  const target = Buffer.from(expected, "utf8");
-  return actual.length === target.length && timingSafeEqual(actual, target);
-}
 
 export async function GET(
   request: NextRequest,
@@ -129,17 +122,13 @@ export async function POST(
 
   if (body.status === "DISPATCHED") {
     // 1. Mandatory seller authorization
-    const { data: secret } = await admin
-      .from("escrow_order_secrets")
-      .select("seller_secret_key")
-      .eq("order_id", id)
-      .maybeSingle();
+    const candidateSellerKey = request.headers.get("x-seller-key") ?? body.key ?? null;
     const actorAuth = await authorizeOrderActor(
       order as EscrowOrder,
-      { sellerToken: request.headers.get("x-seller-token") ?? body.key },
+      { sellerToken: request.headers.get("x-seller-token") ?? candidateSellerKey },
       admin
     );
-    const hasSecretKey = Boolean(secret && matchesSecret(body.key, secret.seller_secret_key));
+    const hasSecretKey = await verifyOrderSellerKey(id, candidateSellerKey, admin);
     if (!hasSecretKey && actorAuth.role !== "seller") {
       return NextResponse.json({ success: false, error: "Seller authorization is required." }, { status: 403 });
     }
@@ -178,17 +167,8 @@ export async function POST(
       { buyerToken, sellerToken },
       admin
     );
-    let hasLegacySellerKey = false;
-    if (!auth.authorized && body.key) {
-      const { data: sec } = await admin
-        .from("escrow_order_secrets")
-        .select("seller_secret_key")
-        .eq("order_id", id)
-        .maybeSingle();
-      if (sec?.seller_secret_key && matchesSecret(body.key, sec.seller_secret_key)) {
-        hasLegacySellerKey = true;
-      }
-    }
+    const hasLegacySellerKey =
+      !auth.authorized && (await verifyOrderSellerKey(id, body.key, admin));
     if (!auth.authorized && !hasLegacySellerKey) {
       return NextResponse.json(
         { success: false, error: "Buyer or seller capability authorization is required to raise a dispute." },

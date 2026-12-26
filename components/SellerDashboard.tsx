@@ -127,7 +127,8 @@ export function SellerDashboard({ open, onClose, initialLookup }: SellerDashboar
     const token = match[1].toLowerCase();
     setSyncingToken(true);
     try {
-      const res = await fetch(`/api/seller?token=${encodeURIComponent(token)}`, {
+      const res = await fetch("/api/seller", {
+        headers: { "x-seller-token": token },
         cache: "no-store",
       });
       const data = (await res.json().catch(() => ({}))) as {
@@ -271,7 +272,7 @@ export function SellerDashboard({ open, onClose, initialLookup }: SellerDashboar
                     setSyncTokenInput(e.target.value);
                     setSyncError(null);
                   }}
-                  placeholder="Paste Device Sync Link (?sellerToken=...) or 64-character seller token"
+                  placeholder="Paste Device Sync Link (#sellerToken=...) or 64-character seller token"
                   className={`${inputClass} flex-1 font-mono text-xs h-11 rounded-xl`}
                 />
                 <button
@@ -365,7 +366,7 @@ export function SellerDashboard({ open, onClose, initialLookup }: SellerDashboar
                   const matchingDeal = getRecentDeals().find((d) => d.id === ord.id);
                   const sellerKey = matchingDeal?.sellerKey || profile?.seller_secret_token;
                   const orderHref = sellerKey
-                    ? `/order/${ord.id}?key=${encodeURIComponent(sellerKey)}`
+                    ? `/order/${ord.id}#key=${encodeURIComponent(sellerKey)}`
                     : `/order/${ord.id}`;
 
                   return (

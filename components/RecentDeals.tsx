@@ -61,7 +61,8 @@ export function RecentDeals({ onOpenSellerDashboard }: RecentDealsProps) {
       const sellerToken = (tokenMatch?.[1] || bareHexMatch?.[1] || "").toLowerCase();
 
       if (sellerToken) {
-        const sellerRes = await fetch(`/api/seller?token=${encodeURIComponent(sellerToken)}`, {
+        const sellerRes = await fetch("/api/seller", {
+          headers: { "x-seller-token": sellerToken },
           cache: "no-store",
         });
         if (!sellerRes.ok) {
@@ -291,7 +292,7 @@ export function RecentDeals({ onOpenSellerDashboard }: RecentDealsProps) {
                   </span>
 
                   <Link
-                    href={`/order/${deal.id}${deal.sellerKey ? `?key=${encodeURIComponent(deal.sellerKey)}` : ""}`}
+                    href={`/order/${deal.id}${deal.sellerKey ? `#key=${encodeURIComponent(deal.sellerKey)}` : ""}`}
                     className="inline-flex min-h-[32px] items-center gap-1 text-xs font-semibold text-amber-400 transition-colors hover:text-amber-300 hover:underline"
                   >
                     Track <ArrowRight className="h-3.5 w-3.5" />
@@ -330,7 +331,7 @@ export function RecentDeals({ onOpenSellerDashboard }: RecentDealsProps) {
             </div>
 
             <p className="text-xs text-slate-400 leading-relaxed">
-              Paste your Seller Device Sync Link (<code className="text-amber-300">?sellerToken=...</code>),
+              Paste your Seller Device Sync Link (<code className="text-amber-300">#sellerToken=...</code>),
               64-character seller token, or a Buyer Release / Order Tracking Link to restore orders onto this browser.
             </p>
 

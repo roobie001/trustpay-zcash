@@ -22,7 +22,10 @@ function isToken(value: unknown): value is string {
 }
 
 export async function GET(request: NextRequest) {
-  const token = request.nextUrl.searchParams.get("token")?.trim();
+  const token = (
+    request.headers.get("x-seller-token") ??
+    request.nextUrl.searchParams.get("token")
+  )?.trim();
   if (!isToken(token)) {
     return NextResponse.json(
       { success: false, error: "A valid seller token is required." },

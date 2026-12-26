@@ -1,25 +1,27 @@
-import { timingSafeEqual } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
-import { hashCapabilityToken } from "@/lib/escrow-store";
+import {
+  hashCapabilityToken,
+  timingSafeStringMatch,
+  verifyOrderSellerKey,
+} from "@/lib/escrow-store";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
 
 export const runtime = "nodejs";
 
-function safeEqual(a: string, b: string): boolean {
-  const aBuf = Buffer.from(a, "utf8");
-  const bBuf = Buffer.from(b, "utf8");
-  if (aBuf.length !== bBuf.length) return false;
-  return timingSafeEqual(aBuf, bBuf);
-}
-
-// Checks `key` query param (order dashboard secret) or `token` query param (seller profile token).
+// Checks `x-seller-key` / `x-seller-token` headers (or legacy `key` / `token` query params during transition).
 export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params;
-  const key = request.nextUrl.searchParams.get("key");
-  const token = request.nextUrl.searchParams.get("token");
+  const key =
+    request.headers.get("x-seller-key")?.trim() ||
+    request.nextUrl.searchParams.get("key")?.trim() ||
+    null;
+  const token =
+    request.headers.get("x-seller-token")?.trim() ||
+    request.nextUrl.searchParams.get("token")?.trim() ||
+    null;
 
   if (!key && !token) {
     return NextResponse.json({ isSeller: false });
@@ -28,17 +30,9 @@ export async function GET(
   try {
     const admin = getSupabaseAdmin();
 
-    // Check order-specific seller key
-    if (key) {
-      const { data: secret } = await admin
-        .from("escrow_order_secrets")
-        .select("seller_secret_key")
-        .eq("order_id", id)
-        .maybeSingle();
-
-      if (secret && safeEqual(key, secret.seller_secret_key)) {
-        return NextResponse.json({ isSeller: true, method: "key" });
-      }
+    // Check order-specific seller key (hashed seller_key_hash with legacy fallback)
+    if (key && (await verifyOrderSellerKey(id, key, admin))) {
+      return NextResponse.json({ isSeller: true, method: "key" });
     }
 
     // Check persistent seller profile token
@@ -57,7 +51,10 @@ export async function GET(
           .maybeSingle();
 
         const tokenHash = hashCapabilityToken(token.trim().toLowerCase());
-        if (seller?.seller_token_hash && safeEqual(tokenHash, seller.seller_token_hash)) {
+        if (
+          seller?.seller_token_hash &&
+          timingSafeStringMatch(tokenHash, seller.seller_token_hash)
+        ) {
           return NextResponse.json({ isSeller: true, method: "token" });
         }
       }

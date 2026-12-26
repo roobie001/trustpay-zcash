@@ -110,12 +110,15 @@ create unique index if not exists idx_escrow_orders_receiving_address
 create table if not exists escrow_order_secrets (
   order_id uuid primary key references escrow_orders (id) on delete cascade,
   seller_secret_key text,
+  seller_key_hash text,
   secret_hash text,
   salt text,
   buyer_token_hash text,
   buyer_claim_hash text,
   created_at timestamptz not null default now()
 );
+alter table escrow_order_secrets add column if not exists seller_key_hash text;
+alter table escrow_order_secrets alter column seller_secret_key drop not null;
 alter table escrow_order_secrets add column if not exists secret_hash text;
 alter table escrow_order_secrets add column if not exists salt text;
 alter table escrow_order_secrets add column if not exists buyer_token_hash text;
@@ -217,6 +220,10 @@ drop policy if exists "Anyone can create escrow orders" on escrow_orders;
 drop policy if exists "Anyone can create sellers" on sellers;
 
 -- Transactional Order Creation RPC (escrow_orders + escrow_order_secrets + payment_requests + audit log)
+drop function if exists public.create_escrow_order_atomic(
+  text, numeric, numeric, text, text, text, uuid, text, text, integer, bigint, integer, timestamptz, text, text, text, text, text, boolean, text
+);
+
 create or replace function create_escrow_order_atomic(
   p_item_title text,
   p_amount numeric,
@@ -237,7 +244,8 @@ create or replace function create_escrow_order_atomic(
   p_secret_hash text,
   p_salt text,
   p_per_order_derived boolean default true,
-  p_buyer_claim_hash text default null
+  p_buyer_claim_hash text default null,
+  p_seller_key_hash text default null
 ) returns uuid
 language plpgsql
 security definer
@@ -289,6 +297,7 @@ begin
   insert into escrow_order_secrets (
     order_id,
     seller_secret_key,
+    seller_key_hash,
     buyer_token_hash,
     buyer_claim_hash,
     secret_hash,
@@ -296,7 +305,15 @@ begin
   )
   values (
     v_order_id,
-    p_seller_secret_key,
+    null,
+    coalesce(
+      nullif(trim(p_seller_key_hash), ''),
+      case
+        when p_seller_secret_key is not null and length(trim(p_seller_secret_key)) > 0
+          then 'sha256:' || encode(digest(trim(p_seller_secret_key), 'sha256'), 'hex')
+        else null
+      end
+    ),
     p_buyer_token_hash,
     p_buyer_claim_hash,
     p_secret_hash,
@@ -353,9 +370,9 @@ end;
 $$;
 
 revoke all on function public.create_escrow_order_atomic(
-  text, numeric, numeric, text, text, text, uuid, text, text, integer, bigint, integer, timestamptz, text, text, text, text, text, boolean, text
+  text, numeric, numeric, text, text, text, uuid, text, text, integer, bigint, integer, timestamptz, text, text, text, text, text, boolean, text, text
 ) from public, anon, authenticated;
 
 grant execute on function public.create_escrow_order_atomic(
-  text, numeric, numeric, text, text, text, uuid, text, text, integer, bigint, integer, timestamptz, text, text, text, text, text, boolean, text
+  text, numeric, numeric, text, text, text, uuid, text, text, integer, bigint, integer, timestamptz, text, text, text, text, text, boolean, text, text
 ) to service_role;

@@ -497,6 +497,40 @@ export async function verifyBuyerOrderToken(
   return { authorized: tokenOk, claimed };
 }
 
+export async function verifyOrderSellerKey(
+  orderId: string,
+  providedKey?: string | null,
+  adminClient?: SupabaseClient
+): Promise<boolean> {
+  const cleanKey = typeof providedKey === "string" ? providedKey.trim() : "";
+  if (!cleanKey) return false;
+
+  const admin = adminClient ?? getSupabaseAdmin();
+  const { data: secret, error } = await admin
+    .from("escrow_order_secrets")
+    .select("*")
+    .eq("order_id", orderId)
+    .maybeSingle();
+
+  if (error || !secret) return false;
+
+  const secretRow = secret as {
+    seller_key_hash?: string | null;
+    seller_secret_key?: string | null;
+  };
+
+  if (typeof secretRow.seller_key_hash === "string" && secretRow.seller_key_hash.length > 0) {
+    return timingSafeStringMatch(hashCapabilityToken(cleanKey), secretRow.seller_key_hash);
+  }
+
+  // Transitional fallback only for pre-migration rows without seller_key_hash
+  if (typeof secretRow.seller_secret_key === "string" && secretRow.seller_secret_key.length > 0) {
+    return timingSafeStringMatch(cleanKey, secretRow.seller_secret_key);
+  }
+
+  return false;
+}
+
 export async function authorizeOrderActor(
   order: EscrowOrder,
   creds: {
@@ -656,6 +690,7 @@ export async function createEscrowOrderTransactional(
   adminClient?: SupabaseClient
 ): Promise<{ orderId: string }> {
   const admin = adminClient ?? getSupabaseAdmin();
+  const sellerKeyHash = hashCapabilityToken(input.sellerDashboardKey);
   const buyerTokenHash = input.buyerToken ? hashCapabilityToken(input.buyerToken) : null;
   const buyerClaimHash = input.buyerClaimSecret
     ? hashCapabilityToken(input.buyerClaimSecret.trim().toLowerCase())
@@ -678,7 +713,8 @@ export async function createEscrowOrderTransactional(
       p_required_confirmations: input.requiredConfirmations,
       p_payment_expires_at: input.expiresAt,
       p_network: input.network,
-      p_seller_secret_key: input.sellerDashboardKey,
+      p_seller_secret_key: null,
+      p_seller_key_hash: sellerKeyHash,
       p_buyer_token_hash: buyerTokenHash,
       p_secret_hash: null,
       p_salt: null,
@@ -686,9 +722,11 @@ export async function createEscrowOrderTransactional(
       ...(buyerClaimHash ? { p_buyer_claim_hash: buyerClaimHash } : {}),
     });
     if (
-      buyerClaimHash &&
       rpcErr &&
-      (isMissingSchemaError(rpcErr) || rpcErr.code === "42883" || rpcErr.code === "PGRST202")
+      (isMissingSchemaError(rpcErr) ||
+        rpcErr.code === "42883" ||
+        rpcErr.code === "PGRST202" ||
+        rpcErr.code === "23502")
     ) {
       const legacyRpc = await admin.rpc("create_escrow_order_atomic", {
         p_item_title: input.itemTitle,
@@ -713,7 +751,7 @@ export async function createEscrowOrderTransactional(
       });
       rpcOrderId = legacyRpc.data;
       rpcErr = legacyRpc.error;
-      if (!rpcErr && typeof rpcOrderId === "string" && rpcOrderId) {
+      if (!rpcErr && typeof rpcOrderId === "string" && rpcOrderId && buyerClaimHash) {
         await admin
           .from("escrow_order_secrets")
           .update({ buyer_claim_hash: buyerClaimHash })
@@ -758,10 +796,18 @@ export async function createEscrowOrderTransactional(
   }
 
   try {
-    const { error: secErr } = await admin.from("escrow_order_secrets").insert({
+    let { error: secErr } = await admin.from("escrow_order_secrets").insert({
       order_id: order.id,
-      seller_secret_key: input.sellerDashboardKey,
+      seller_secret_key: null,
+      seller_key_hash: sellerKeyHash,
     });
+    if (secErr && (isMissingSchemaError(secErr) || secErr.code === "23502")) {
+      const legacySec = await admin.from("escrow_order_secrets").insert({
+        order_id: order.id,
+        seller_secret_key: input.sellerDashboardKey,
+      });
+      secErr = legacySec.error;
+    }
     if (secErr) {
       throw new Error(`Seller key creation failed: ${secErr.message}`);
     }

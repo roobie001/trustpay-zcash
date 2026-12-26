@@ -62,13 +62,13 @@ const stages = [
 export default function OrderPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
   const searchParams = useSearchParams();
-  const urlKey = searchParams.get("key");
+  const [urlKey, setUrlKey] = useState<string | null>(null);
 
   const [order, setOrder] = useState<EscrowOrder | null>(null);
   const [loading, setLoading] = useState(true);
   const [notFound, setNotFound] = useState(false);
   const [sellerAuthorized, setSellerAuthorized] = useState(false);
-  const [activeSellerKey, setActiveSellerKey] = useState<string | null>(urlKey);
+  const [activeSellerKey, setActiveSellerKey] = useState<string | null>(null);
   const [sellerDashOpen, setSellerDashOpen] = useState(false);
 
   const [error, setError] = useState<string | null>(null);
@@ -86,7 +86,7 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
   const [isDigitalPickup, setIsDigitalPickup] = useState(false);
   const [riderPhone, setRiderPhone] = useState("");
   const [waybillNotes, setWaybillNotes] = useState("");
-  const [dispatchKeyInput, setDispatchKeyInput] = useState(urlKey || "");
+  const [dispatchKeyInput, setDispatchKeyInput] = useState("");
   const [dispatchError, setDispatchError] = useState<string | null>(null);
 
   // Dispute Drawer state
@@ -107,43 +107,71 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
     void getZecRates().then(setRates);
   }, []);
 
-  // Hydrate private buyer capability token from URL (#buyer=... or ?buyer=...) or localStorage and scrub URL bar
+  // Hydrate private buyer token (#buyer= / ?buyer=) and seller key (#key= / ?key=) client-side and scrub URL bar
   useEffect(() => {
     if (typeof window === "undefined") return;
     let active = true;
     const queryToken = searchParams.get("buyer");
+    const queryKey = searchParams.get("key");
     const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ""));
     const hashToken = hashParams.get("buyer");
+    const hashKey = hashParams.get("key");
     const urlCandidate = (hashToken || queryToken || "").trim();
     const validUrlToken = /^[a-f0-9]{64}$/i.test(urlCandidate)
       ? urlCandidate.toLowerCase()
       : null;
 
+    const rawUrlSellerKey = (hashKey || queryKey || "").trim() || null;
+    const sellerStorageKey = `trustpay_seller_key_${id}`;
+    if (rawUrlSellerKey) {
+      try {
+        window.sessionStorage.setItem(sellerStorageKey, rawUrlSellerKey);
+      } catch {
+        // Ignore storage errors
+      }
+    }
+    let storedSellerKey: string | null = rawUrlSellerKey;
+    if (!storedSellerKey) {
+      try {
+        storedSellerKey = window.sessionStorage.getItem(sellerStorageKey);
+      } catch {
+        storedSellerKey = null;
+      }
+    }
+
     if (validUrlToken) {
       saveBuyerOrderToken(id, validUrlToken);
+    }
+
+    if (validUrlToken || rawUrlSellerKey || hashToken || hashKey || queryToken || queryKey) {
       try {
         const cleaned = new URL(window.location.href);
         cleaned.searchParams.delete("buyer");
-        if (hashToken) {
-          hashParams.delete("buyer");
-          const nextHash = hashParams.toString();
-          cleaned.hash = nextHash ? `#${nextHash}` : "";
-        }
+        cleaned.searchParams.delete("key");
+        hashParams.delete("buyer");
+        hashParams.delete("key");
+        const nextHash = hashParams.toString();
+        cleaned.hash = nextHash ? `#${nextHash}` : "";
         window.history.replaceState(null, "", cleaned.toString());
       } catch {
         // Ignore history errors
       }
     }
 
-    const resolved = validUrlToken || getSavedBuyerOrderToken(id);
+    const resolvedBuyer = validUrlToken || getSavedBuyerOrderToken(id);
     const timer = window.setTimeout(() => {
       if (!active) return;
-      if (resolved) {
-        setBuyerToken(resolved);
+      if (resolvedBuyer) {
+        setBuyerToken(resolvedBuyer);
         if (validUrlToken) {
           setError(null);
           setBuyerRecoveryError(null);
         }
+      }
+      if (storedSellerKey) {
+        setUrlKey(storedSellerKey);
+        setActiveSellerKey((prev) => prev || storedSellerKey);
+        setDispatchKeyInput((prev) => prev || storedSellerKey);
       }
     }, 0);
 
@@ -222,7 +250,10 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
       }
 
       try {
-        const res = await fetch(`/api/orders/${id}/verify-seller?key=${encodeURIComponent(keyToTest)}`);
+        const res = await fetch(`/api/orders/${encodeURIComponent(id)}/verify-seller`, {
+          headers: { "x-seller-key": keyToTest },
+          cache: "no-store",
+        });
         const data = (await res.json()) as { isSeller?: boolean };
         if (active) {
           if (data.isSeller) {
@@ -769,7 +800,7 @@ export default function OrderPage({ params }: { params: Promise<{ id: string }> 
               Seller Ledger
             </button>
             <Link
-              href={activeSellerKey ? `/dashboard?key=${encodeURIComponent(activeSellerKey)}` : "/dashboard"}
+              href="/dashboard"
               className="inline-flex items-center gap-1.5 rounded-lg border border-purple-500/40 bg-purple-900/60 px-3 py-1.5 text-xs font-semibold text-purple-200 hover:bg-purple-800/80 transition"
             >
               <LayoutDashboard className="h-3.5 w-3.5" />

@@ -1,16 +1,8 @@
-import { timingSafeEqual } from "node:crypto";
 import type { NextRequest } from "next/server";
 import type { getSupabaseAdmin } from "@/lib/supabase-admin";
-import { authorizeOrderActor } from "@/lib/escrow-store";
+import { authorizeOrderActor, verifyOrderSellerKey } from "@/lib/escrow-store";
 import { mergeOrderMetadata, parseOrderMetadata, type OrderMetadata } from "@/lib/storage";
 import type { EscrowOrder } from "@/lib/supabase";
-
-function matchesSecret(value: unknown, expected: string): boolean {
-  if (typeof value !== "string" || !expected) return false;
-  const actual = Buffer.from(value, "utf8");
-  const target = Buffer.from(expected, "utf8");
-  return actual.length === target.length && timingSafeEqual(actual, target);
-}
 
 export function sanitizeDeliveryNotesForRole(
   rawNotes: string | null | undefined,
@@ -51,15 +43,8 @@ export async function checkOrderReadAuth(
     return actor.role;
   }
 
-  if (sellerToken) {
-    const { data: sec } = await admin
-      .from("escrow_order_secrets")
-      .select("seller_secret_key")
-      .eq("order_id", order.id)
-      .maybeSingle();
-    if (sec?.seller_secret_key && matchesSecret(sellerToken, sec.seller_secret_key)) {
-      return "seller";
-    }
+  if (sellerToken && (await verifyOrderSellerKey(order.id, sellerToken, admin))) {
+    return "seller";
   }
 
   return "public";

@@ -91,10 +91,14 @@ export function CreateEscrowModal({ open, onClose }: Props) {
     async function hydrate() {
       const savedProfile = getSavedSellerProfile();
 
-      // Check URL parameter or token in server database
+      // Check URL fragment (#sellerToken=...) or legacy query string (?sellerToken=...) during transition
       const url = new URL(window.location.href);
+      const hashParams = new URLSearchParams(url.hash.replace(/^#/, ""));
+      const hashToken = hashParams.get("sellerToken");
+      const queryToken = url.searchParams.get("sellerToken");
       const token =
-        url.searchParams.get("sellerToken") ??
+        hashToken ??
+        queryToken ??
         savedProfile?.seller_secret_token ??
         localStorage.getItem(TOKEN_KEY);
 
@@ -104,7 +108,10 @@ export function CreateEscrowModal({ open, onClose }: Props) {
       }
 
       try {
-        const response = await fetch(`/api/seller?token=${encodeURIComponent(token)}`);
+        const response = await fetch("/api/seller", {
+          headers: { "x-seller-token": token.trim() },
+          cache: "no-store",
+        });
         if (response.ok) {
           const data = (await response.json()) as { seller: Seller };
           if (active && data.seller) {
@@ -123,8 +130,12 @@ export function CreateEscrowModal({ open, onClose }: Props) {
               seller_secret_token: cleanToken,
             });
 
-            if (url.searchParams.has("sellerToken")) {
-              window.history.replaceState({}, "", window.location.pathname);
+            if (hashParams.has("sellerToken") || url.searchParams.has("sellerToken")) {
+              hashParams.delete("sellerToken");
+              url.searchParams.delete("sellerToken");
+              const nextHash = hashParams.toString();
+              url.hash = nextHash ? `#${nextHash}` : "";
+              window.history.replaceState({}, "", url.toString());
             }
           }
         } else if (response.status === 404 || response.status === 400) {
@@ -306,7 +317,7 @@ export function CreateEscrowModal({ open, onClose }: Props) {
         data.claimSecret ? `#claim=${encodeURIComponent(data.claimSecret)}` : ""
       }`;
       const trackLink = `${window.location.origin}/order/${data.id}${
-        data.sellerKey ? `?key=${encodeURIComponent(data.sellerKey)}` : ""
+        data.sellerKey ? `#key=${encodeURIComponent(data.sellerKey)}` : ""
       }`;
 
       setResult(payLink);
@@ -365,7 +376,7 @@ export function CreateEscrowModal({ open, onClose }: Props) {
   const profileReady = Boolean(seller) && !editing;
   const syncLink =
     seller && sellerTokenState
-      ? `${window.location.origin}/?sellerToken=${sellerTokenState}`
+      ? `${window.location.origin}/#sellerToken=${sellerTokenState}`
       : "";
 
   const calculatedTotal =
