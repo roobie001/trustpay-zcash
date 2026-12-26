@@ -1,7 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
 import { mergeOrderMetadata, parseOrderMetadata, type OrderMetadata, type DisputeMessage } from "@/lib/storage";
-import { authorizeOrderActor, recordEscrowAuditLog } from "@/lib/escrow-store";
+import {
+  authorizeOrderActor,
+  recordEscrowAuditLog,
+  timingSafeStringMatch,
+} from "@/lib/escrow-store";
 import type { EscrowOrder } from "@/lib/supabase";
 
 export const runtime = "nodejs";
@@ -70,7 +74,7 @@ export async function POST(
       .select("seller_secret_key")
       .eq("order_id", id)
       .maybeSingle();
-    if (sec?.seller_secret_key && sec.seller_secret_key === body.key.trim()) {
+    if (sec?.seller_secret_key && timingSafeStringMatch(body.key.trim(), sec.seller_secret_key)) {
       hasLegacySellerKey = true;
     }
   }

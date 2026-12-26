@@ -120,12 +120,13 @@ export function timingSafeStringMatch(a: string, b: string): boolean {
 }
 
 function getCapabilitySigningSecret(): string {
-  return (
-    process.env.TRUSTPAY_CAPABILITY_SECRET ||
-    process.env.SUPABASE_SERVICE_ROLE_KEY ||
-    process.env.ZCASH_SHIELDED_RELAYER_TOKEN ||
-    "trustpay-dev-capability-secret"
-  );
+  const secret = process.env.TRUSTPAY_CAPABILITY_SECRET?.trim();
+  if (!secret) {
+    throw new Error(
+      "TRUSTPAY_CAPABILITY_SECRET is not set. Configure TRUSTPAY_CAPABILITY_SECRET to derive capability tokens."
+    );
+  }
+  return secret;
 }
 
 export function deriveFallbackBuyerToken(orderId: string, salt: string): string {
