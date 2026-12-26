@@ -4761,7 +4761,13 @@ function checkBearerAuth(req, res, next) {
 }
 
 const app = express();
-app.set("trust proxy", 1);
+const TRUST_PROXY_HOPS = Math.max(
+  0,
+  Number.isFinite(Number(process.env.ZCASH_RELAYER_TRUST_PROXY_HOPS))
+    ? Number(process.env.ZCASH_RELAYER_TRUST_PROXY_HOPS)
+    : 1
+);
+app.set("trust proxy", TRUST_PROXY_HOPS);
 app.use(express.json({ limit: "256kb" }));
 
 const RATE_LIMIT_WINDOW_MS = Math.max(
@@ -4776,16 +4782,18 @@ const RELEASE_RATE_LIMIT_MAX = Math.max(
   1,
   Number(process.env.ZCASH_RELAYER_RELEASE_RATE_LIMIT_MAX || 20)
 );
+const RELEASE_ORDER_RATE_LIMIT_MAX = Math.max(
+  1,
+  Number(process.env.ZCASH_RELAYER_RELEASE_ORDER_RATE_LIMIT_MAX || 5)
+);
 
 function getClientIp(req) {
-  const forwarded = req.headers["x-forwarded-for"];
-  if (typeof forwarded === "string" && forwarded.trim()) {
-    return forwarded.split(",")[0].trim();
-  }
+  // Rely strictly on Express `trust proxy` resolution (`req.ip`) and never
+  // read client-supplied X-Forwarded-For[0] directly.
   return req.ip || req.socket?.remoteAddress || "unknown";
 }
 
-function createRateLimiter({ windowMs, max, keyPrefix }) {
+function createRateLimiter({ windowMs, max, keyPrefix, getKey }) {
   const buckets = new Map();
   return function rateLimitMiddleware(req, res, next) {
     const now = Date.now();
@@ -4794,7 +4802,9 @@ function createRateLimiter({ windowMs, max, keyPrefix }) {
         if (now >= v.resetAt) buckets.delete(k);
       }
     }
-    const bucketKey = `${keyPrefix}:${getClientIp(req)}`;
+    const rawKey = typeof getKey === "function" ? getKey(req) : getClientIp(req);
+    if (!rawKey) return next();
+    const bucketKey = `${keyPrefix}:${rawKey}`;
     let entry = buckets.get(bucketKey);
     if (!entry || now >= entry.resetAt) {
       entry = { count: 0, resetAt: now + windowMs };
@@ -4831,6 +4841,15 @@ const releaseRateLimit = createRateLimiter({
   windowMs: RATE_LIMIT_WINDOW_MS,
   max: RELEASE_RATE_LIMIT_MAX,
   keyPrefix: "release",
+});
+const releaseOrderRateLimit = createRateLimiter({
+  windowMs: RATE_LIMIT_WINDOW_MS,
+  max: RELEASE_ORDER_RATE_LIMIT_MAX,
+  keyPrefix: "release-order",
+  getKey: (req) => {
+    const raw = req.body?.orderId;
+    return typeof raw === "string" && raw.trim() ? raw.trim().toLowerCase() : null;
+  },
 });
 
 function formatNetworkHealth(cache) {
@@ -5756,16 +5775,15 @@ function inferOrderNetworkFromDbRow(row) {
 
 async function verifyReleaseAgainstDatabase({ network, orderId, toAddress, payoutZats }) {
   if (!isReleaseDbVerificationEnabled()) {
-    return { verified: true, skipped: true };
+    return {
+      verified: false,
+      statusCode: 503,
+      error:
+        "Release refused: ZCASH_RELAYER_VERIFY_DB must be set to 'true' alongside SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.",
+    };
   }
 
-  const supabaseUrl = (
-    process.env.SUPABASE_URL ||
-    process.env.NEXT_PUBLIC_SUPABASE_URL ||
-    ""
-  )
-    .trim()
-    .replace(/\/$/, "");
+  const supabaseUrl = (process.env.SUPABASE_URL || "").trim().replace(/\/$/, "");
   const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
 
   if (!supabaseUrl || !serviceRoleKey) {
@@ -5773,7 +5791,7 @@ async function verifyReleaseAgainstDatabase({ network, orderId, toAddress, payou
       verified: false,
       statusCode: 503,
       error:
-        "Relayer DB verification is enabled (ZCASH_RELAYER_VERIFY_DB=true), but SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY is missing.",
+        "Release refused: SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required for release database verification.",
     };
   }
 
@@ -5960,6 +5978,19 @@ async function handleRelease(req, res) {
         ? `TrustPay Escrow Payout (${cleanOrderId})`
         : null;
 
+  const dbCheck = await verifyReleaseAgainstDatabase({
+    network,
+    orderId: cleanOrderId,
+    toAddress: recipient,
+    payoutZats,
+  });
+  if (!dbCheck.verified) {
+    return res.status(dbCheck.statusCode || 403).json({
+      success: false,
+      error: dbCheck.error || "Database verification failed for release.",
+    });
+  }
+
   // Fast pre-queue check: if durable payout ledger already confirmed a broadcast txid, return idempotently
   const preExisting = getPayoutLedgerEntry(network, {
     idempotencyKey: cleanIdempotencyKey,
@@ -5991,19 +6022,6 @@ async function handleRelease(req, res) {
       status: "RELEASE_PENDING",
       idempotencyKey: cleanIdempotencyKey,
       message: "Payout broadcast is already queued or in progress.",
-    });
-  }
-
-  const dbCheck = await verifyReleaseAgainstDatabase({
-    network,
-    orderId: cleanOrderId,
-    toAddress: recipient,
-    payoutZats,
-  });
-  if (!dbCheck.verified) {
-    return res.status(dbCheck.statusCode || 403).json({
-      success: false,
-      error: dbCheck.error || "Database verification failed for release.",
     });
   }
 
@@ -6261,8 +6279,15 @@ function handleReleaseStatus(req, res) {
   });
 }
 
-app.post("/api/release", releaseRateLimit, handleRelease);
-app.post("/release", checkBearerAuth, generalApiRateLimit, releaseRateLimit, handleRelease);
+app.post("/api/release", releaseRateLimit, releaseOrderRateLimit, handleRelease);
+app.post(
+  "/release",
+  checkBearerAuth,
+  generalApiRateLimit,
+  releaseRateLimit,
+  releaseOrderRateLimit,
+  handleRelease
+);
 app.get("/api/release/status", handleReleaseStatus);
 app.get("/release/status", checkBearerAuth, generalApiRateLimit, handleReleaseStatus);
 
@@ -6278,8 +6303,10 @@ function isMainModule() {
 if (isMainModule()) {
   const server = app.listen(PORT, "0.0.0.0", () => {
     console.log(`[trustpay-shielded-relayer] listening on port ${PORT}`);
+    const hasSupabaseUrl = Boolean((process.env.SUPABASE_URL || "").trim());
+    const hasServiceKey = Boolean((process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim());
     console.log(
-      `[trustpay-shielded-relayer] release DB verification: ${isReleaseDbVerificationEnabled() ? "ENABLED (ZCASH_RELAYER_VERIFY_DB=true)" : "disabled (set ZCASH_RELAYER_VERIFY_DB=true + SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY to enforce)"}`
+      `[trustpay-shielded-relayer] release DB verification: ${isReleaseDbVerificationEnabled() && hasSupabaseUrl && hasServiceKey ? "ENABLED" : "REFUSING RELEASES (set ZCASH_RELAYER_VERIFY_DB=true, SUPABASE_URL, and SUPABASE_SERVICE_ROLE_KEY)"}`
     );
 
     if (!DATA_DIR_STATE.available) {
