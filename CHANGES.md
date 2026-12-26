@@ -108,14 +108,55 @@ Protected Zcash files (`lib/zcash-verifier.ts`, `lib/zcash-payout.ts`, `lib/zcas
 
 ---
 
+## Batch 1 & Batch 2 Hardening Commits
+
+### Batch 1 — Fix 1 (`b613a6f`): Delete unused unauthenticated `/fund` and `/api/escrow/*` routes
+- **What changed:** Confirmed zero frontend/test callers, then removed `app/api/orders/[id]/fund/route.ts`, `app/api/escrow/fund/route.ts`, and `app/api/escrow/status/route.ts`.
+- **How to test:** `POST /api/orders/<id>/fund`, `POST /api/escrow/fund`, and `GET /api/escrow/status` all return `404`.
+
+### Batch 1 — Fix 2 (`af12dbb`): Mandatory relayer DB verification, trusted proxy IP, and per-order rate limiting
+- **What changed:**
+  - `verifyReleaseAgainstDatabase()` in `zcash-shielded-relayer/server.js` now fails closed (`503`) unless `ZCASH_RELAYER_VERIFY_DB=true`, `SUPABASE_URL`, and `SUPABASE_SERVICE_ROLE_KEY` are all set (runs before fast ledger shortcuts).
+  - Updated `getClientIp()` to rely strictly on Express `trust proxy` resolution (`req.ip`, configurable via `ZCASH_RELAYER_TRUST_PROXY_HOPS`, default `1`) rather than client-spoofable `X-Forwarded-For[0]`.
+  - Added per-`orderId` release rate limiting (`releaseOrderRateLimit`, configurable via `ZCASH_RELAYER_RELEASE_ORDER_RATE_LIMIT_MAX`, default `5` per window) on `POST /api/release` and `POST /release`.
+- **Files changed:** `zcash-shielded-relayer/server.js`
+- **How to test:** Calling `POST /api/release` with any of `ZCASH_RELAYER_VERIFY_DB`, `SUPABASE_URL`, or `SUPABASE_SERVICE_ROLE_KEY` missing returns `503`. Sending >5 `/api/release` calls for the same `orderId` within 60s with rotating `X-Forwarded-For` headers returns `429`.
+
+### Batch 1 — Fix 3 (`f5b8d62`): Remove secret fallbacks & use constant-time secret comparison
+- **What changed:**
+  - `app/api/webhooks/relayer/route.ts` now requires `TRUSTPAY_WEBHOOK_SECRET` strictly (`503` if unset; removed `ZCASH_SHIELDED_RELAYER_TOKEN` and `ZCASH_RELAYER_TOKEN` fallbacks).
+  - `lib/escrow-store.ts` `getCapabilitySigningSecret()` now requires `TRUSTPAY_CAPABILITY_SECRET` strictly (throws clear error if unset; removed `SUPABASE_SERVICE_ROLE_KEY`, `ZCASH_SHIELDED_RELAYER_TOKEN`, and `"trustpay-dev-capability-secret"` fallbacks).
+  - `app/api/orders/[id]/meta/route.ts` replaced `===` secret comparison with `timingSafeStringMatch` (`timingSafeEqual`).
+- **Files changed:** `app/api/webhooks/relayer/route.ts`, `lib/escrow-store.ts`, `app/api/orders/[id]/meta/route.ts`
+- **How to test:** Unset `TRUSTPAY_WEBHOOK_SECRET` and `POST /api/webhooks/relayer` -> expects `503`. Set `TRUSTPAY_WEBHOOK_SECRET` and verify Bearer/HMAC webhook returns `200`, while `ZCASH_SHIELDED_RELAYER_TOKEN` is rejected (`401`).
+
+### Batch 2 — Fix 4 (`d38dcf9`): Move `?key=` and `?sellerToken=` to URL fragments & hash `seller_secret_key`
+- **What changed:**
+  - Seller tracking links and device sync links now generate `#key=<sellerKey>` and `#sellerToken=<token>` URL fragments instead of `?key=` / `?sellerToken=` query strings, scrubbed client-side via `window.history.replaceState` (`components/create-escrow-modal.tsx`, `components/SellerDashboard.tsx`, `components/RecentDeals.tsx`, `app/order/[id]/page.tsx`).
+  - Client-side hydration still reads legacy `?key=` and `?sellerToken=` query links during a transition period and sends credentials via `x-seller-key` / `x-seller-token` HTTP headers (`app/api/seller/route.ts` and `app/api/orders/[id]/verify-seller/route.ts` continue supporting query params during transition).
+  - Added shared `verifyOrderSellerKey()` in `lib/escrow-store.ts` checking `escrow_order_secrets.seller_key_hash` (`sha256:`) via `timingSafeStringMatch` (falling back to plaintext `seller_secret_key` only for un-migrated rows), updated `createEscrowOrderTransactional()` to store `seller_key_hash` with `seller_secret_key: null`, updated `supabase/schema.sql`, and created `supabase/migrations/20261226_hash_order_seller_keys.sql`.
+- **Files changed:** `lib/escrow-store.ts`, `lib/order-read-auth.ts`, `app/api/seller/route.ts`, `app/api/orders/[id]/verify-seller/route.ts`, `app/api/orders/[id]/status/route.ts`, `app/api/orders/[id]/meta/route.ts`, `components/create-escrow-modal.tsx`, `components/SellerDashboard.tsx`, `components/RecentDeals.tsx`, `app/order/[id]/page.tsx`, `supabase/schema.sql`, `supabase/migrations/20261226_hash_order_seller_keys.sql` *(new)*
+- **How to test:** Create a new order -> tracking link uses `/order/<id>#key=...` and sync link uses `/#sellerToken=...`; legacy `?key=` and `?sellerToken=` URLs still hydrate and scrub from the address bar. After running the migration, `escrow_order_secrets.seller_secret_key` is `NULL` and `seller_key_hash` starts with `sha256:`.
+
+### Batch 2 — Fix 5 (`50c9115`): Strip TXIDs & verified amounts from unauthenticated `/status` and `/events`, confirm `randomUUID()`
+- **What changed:**
+  - `GET /api/orders/[id]/status` (`app/api/orders/[id]/status/route.ts`) and `GET /api/orders/[id]/events` (`app/api/orders/[id]/events/route.ts`) check `checkOrderReadAuth()` and strip `deposit_txid`, `fund_txid`, `release_txid`, `verified_amount_zatoshis` (`depositTxid`, `releaseTxid`, `verifiedAmountZatoshis` in SSE) for `"public"` callers while preserving `/pay` summary/progress fields (`status`, `payment_status`, `receiving_address`, `expected_amount_zatoshis`, `confirmations`, `required_confirmations`, `payment_expires_at`).
+  - `sanitizeDeliveryNotesForRole()` (`lib/order-read-auth.ts`) also strips `verified_amount_zatoshis`, `payout_txid`, and `payout_explorer_url` from `delivery_notes` metadata on `"public"` reads.
+  - `app/pay/[id]/pay-client.tsx` attaches `x-buyer-token` on `/status` polls when claimed.
+  - Confirmed `escrow_orders.id` uses Postgres CSPRNG `gen_random_uuid()` and explicitly passes `crypto.randomUUID()` on fallback inserts in `lib/escrow-store.ts`.
+- **Files changed:** `app/api/orders/[id]/status/route.ts`, `app/api/orders/[id]/events/route.ts`, `lib/order-read-auth.ts`, `app/pay/[id]/pay-client.tsx`, `lib/escrow-store.ts`
+- **How to test:** Request `GET /api/orders/<id>/status` and `GET /api/orders/<id>/events` without auth headers -> response keeps `receiving_address`, `expected_amount_zatoshis`, `status`, `confirmations`, and omits `deposit_txid`, `fund_txid`, `release_txid`, and `verified_amount_zatoshis`.
+
+---
+
 ## Automated Verification Run on `security-fixes`
 
-After the final commit (`478b8c0`), the following passed with exit code `0`:
+After commit `50c9115`, the following passed with exit code `0`:
 - `npm run lint` (`eslint`)
 - `npm run build` (`next build --webpack`)
 - `node --check zcash-shielded-relayer/server.js`
 - `test-relayer-phase1.mjs` (mock CLI & lifecycle Phase 1 / 1.1 / 1.2 / 1.3 / 1.5.1 / 1.5.2)
-- `test-escrow-e2e.mjs` (R1–R6, D1–D4, T1–T9 against mocked CLI/relayer/in-memory DB)
+- `test-escrow-e2e.mjs` (R1–R6 including mandatory DB check 503 + per-order rate limit, D1–D4, T1–T9 against mocked CLI/relayer/in-memory DB)
 
 ---
 
@@ -131,31 +172,37 @@ Run these migration files in Supabase **in order**:
    *(Adds `escrow_order_secrets.buyer_claim_hash` and updates `create_escrow_order_atomic` RPC.)*
 4. `supabase/migrations/20261225_add_missing_order_columns.sql`
    *(Adds missing `vendor_address` and `buyer_address` columns on legacy `escrow_orders` tables, drops `NOT NULL` on `seller_phone`, and updates `escrow_orders_status_check`.)*
+5. `supabase/migrations/20261226_hash_order_seller_keys.sql`
+   *(Adds `escrow_order_secrets.seller_key_hash`, drops `NOT NULL` on `seller_secret_key`, backfills SHA-256 hashes, clears plaintext `seller_secret_key`, and updates `create_escrow_order_atomic` RPC.)*
 
 *(Also confirm you already ran `supabase/migrations/20261204_escrow_payment_lifecycle.sql` earlier so `payout_lock_at` and `payment_requests` exist.)*
 
-### Step 2: Add Railway Environment Variables for Relayer DB Verification
-In your **Railway** `zcash-shielded-relayer` service **Variables** (leave `ZCASH_RELAYER_VERIFY_DB` off until Supabase URL + key are saved, or set all 3 together before deploying `security-fixes`):
-1. `SUPABASE_URL` = your active `https://<project-ref>.supabase.co` URL
-2. `SUPABASE_SERVICE_ROLE_KEY` = your Supabase `service_role` secret key
-3. `ZCASH_RELAYER_VERIFY_DB` = `true`
-4. Optional rate-limit overrides:
+### Step 2: Configure Required Environment Variables BEFORE Deploying!
+
+**Railway (`zcash-shielded-relayer`) — Required before `/api/release` works:**
+1. `SUPABASE_URL` = your active `https://<project-ref>.supabase.co` URL *(relayer now refuses `/api/release` with `503` if unset)*
+2. `SUPABASE_SERVICE_ROLE_KEY` = your Supabase `service_role` secret key *(refuses `503` if unset)*
+3. `ZCASH_RELAYER_VERIFY_DB` = `true` *(refuses `503` if not `"true"`)*
+4. `TRUSTPAY_WEBHOOK_SECRET` = dedicated 32-byte hex secret (`openssl rand -hex 32`), matching Vercel
+5. Optional proxy & rate-limit tuning:
+   - `ZCASH_RELAYER_TRUST_PROXY_HOPS=1`
    - `ZCASH_RELAYER_RATE_LIMIT_WINDOW_MS=60000`
    - `ZCASH_RELAYER_RATE_LIMIT_MAX=180`
    - `ZCASH_RELAYER_RELEASE_RATE_LIMIT_MAX=20`
+   - `ZCASH_RELAYER_RELEASE_ORDER_RATE_LIMIT_MAX=5`
+
+**Vercel (Next.js app) & local `.env.local` — Required:**
+1. `TRUSTPAY_WEBHOOK_SECRET` = same dedicated secret configured on Railway *(required by `POST /api/webhooks/relayer`; no fallback to relayer token)*
+2. `TRUSTPAY_CAPABILITY_SECRET` = independent 32-byte hex secret (`openssl rand -hex 32`) *(required if any legacy pre-migration order lacks `buyer_token_hash`; no fallback to service-role key or hardcoded default)*
+3. Verify `ZCASH_DEMO_MODE` is unset or `"false"` and `ZCASH_ALLOW_UNCONFIRMED_UTXOS` is unset or `"false"`.
 
 ### Step 3: Merge & Deploy Code (`security-fixes` -> Railway & Vercel)
 1. Review `git diff main..security-fixes`, merge `security-fixes` into `main` (or deploy `security-fixes` preview first), and push to GitHub so both **Railway** and **Vercel** build and deploy.
-2. Verify Vercel has `ZCASH_DEMO_MODE` unset or `"false"` and `ZCASH_ALLOW_UNCONFIRMED_UTXOS` unset or `"false"`.
 
 ### Step 4: Rotate Exposed / Shared Secrets (Recommended Right After Deploy)
-1. **Rotate `ZCASH_SHIELDED_RELAYER_TOKEN`** (`openssl rand -hex 32`):
-   - Update in **both** Railway (`ZCASH_SHIELDED_RELAYER_TOKEN`) and Vercel (`ZCASH_SHIELDED_RELAYER_TOKEN`).
-   - Also set a **separate** `TRUSTPAY_WEBHOOK_SECRET` on both Railway and Vercel, and set `TRUSTPAY_CAPABILITY_SECRET` on Vercel so relayer/webhook/DB secrets are not shared.
+1. **Rotate `ZCASH_SHIELDED_RELAYER_TOKEN`** (`openssl rand -hex 32`) in **both** Railway and Vercel so it is never shared with webhooks or capability signing.
 2. **Rotate existing `seller_secret_token` values:**
-   - Because previous `sellers` rows were exposed under the old `anon SELECT` policy before Step 1, either:
-     - **Soft reset (recommended for existing vendors):** In Supabase SQL Editor after users migrate, delete or expire untrusted test seller rows, or have active vendors click `"Edit Profile"` / create a fresh profile in the UI so they receive a brand-new server-generated `issuedToken` (and update their `?sellerToken=` bookmark), **or**
-     - Issue fresh tokens cleanly if migrating to a fresh Supabase project (note your earlier `ENOTFOUND yhmpfqtrfxtjqqwkixjn.supabase.co` DNS error—if creating a fresh Supabase project, all new sellers automatically receive fresh hashed tokens).
+   - Because previous `sellers` rows were exposed under the old `anon SELECT` policy before Step 1, either clean out old test seller rows or have active vendors create a fresh profile in the UI so they receive a brand-new `issuedToken` (and update their `#sellerToken=` bookmark).
 3. *(Optional, for Mainnet/production hardening)* Restrict Railway ingress as described in `zcash-shielded-relayer/README.md`.
 
 ---
@@ -166,23 +213,24 @@ In your **Railway** `zcash-shielded-relayer` service **Variables** (leave `ZCASH
    - With `NEXT_PUBLIC_SUPABASE_ANON_KEY`, request `<SUPABASE_URL>/rest/v1/sellers?select=*` and `.../escrow_orders?select=*` -> verify empty `[]` responses.
    - Verify no errors in Vercel logs when opening `/` and `/dashboard`.
 2. **Create Seller Profile & Verify Hashed Token:**
-   - Open the app on `/` -> `"Create Escrow Link"` -> save a Testnet (`utest1...`) seller profile.
+   - Open `/` -> `"Create Escrow Link"` -> save a Testnet (`utest1...`) seller profile.
    - Confirm Seller Profile saves cleanly (`POST /api/seller` returns `200`, `issuedToken` stored locally, `GET /api/seller` never returns plaintext token).
-   - Copy the `"Device Sync Link"` (`/?sellerToken=...`) and open it in an **incognito/second browser** -> confirm seller profile loads cleanly and `"Seller Dashboard"` unlocks orders (`GET /api/seller/orders` works with `x-seller-token`, fails with `401` without it).
+   - Copy the `"Device Sync Link"` (`/#sellerToken=...`) and open it in an **incognito/second browser** -> confirm seller profile loads cleanly and `"Seller Dashboard"` unlocks orders (`GET /api/seller/orders` works with `x-seller-token`, fails with `401` without it).
 3. **Create Order & Verify `#claim=` Link + Unclaimed Protection:**
    - Create a small Testnet order (e.g., `0.0001 TAZ`).
-   - Confirm the copied Buyer Pay Link and WhatsApp Share Link contain `#claim=<64-hex>`.
+   - Confirm the copied Buyer Pay Link and WhatsApp Share Link contain `#claim=<64-hex>`, and the Seller Tracking Link contains `#key=<64-hex>`.
+   - Confirm unauthenticated `GET /api/orders/<orderId>/status` keeps `/pay` summary fields and omits `deposit_txid`, `fund_txid`, `release_txid`, and `verified_amount_zatoshis`.
    - **Negative test:** Open `/pay/<orderId>` in an incognito window **without** `#claim=...`, fill the form, and submit -> confirm it fails with `403` (`"A valid per-order buyer claim link is required..."`).
 4. **Claim Checkout & Shielded Payment Detection:**
    - Open the full `/pay/<orderId>#claim=<secret>` link in incognito -> notice `#claim=` is scrubbed from the address bar -> submit buyer details -> confirm checkout QR / diversified `utest1...` Orchard address loads (`POST /api/orders/[id]/buyer` returns `200` and `buyerToken`).
    - Send exact `0.0001 TAZ` from Zingo/YWallet/shielded wallet to the displayed diversified Orchard address.
    - Confirm UI detects the deposit on-chain (`PENDING_PAYMENT` -> `HELD_IN_ESCROW`) and redirects/links to `/order/<orderId>#buyer=<buyerToken>`.
 5. **Seller Dispatch:**
-   - Open the Seller Tracking Link (`/order/<orderId>?key=<sellerKey>`) or click `"View Order"` from `"Seller Dashboard"`.
+   - Open the Seller Tracking Link (`/order/<orderId>#key=<sellerKey>`) or click `"View Order"` from `"Seller Dashboard"` (also test a legacy `?key=` URL once to verify transition fallback).
    - Confirm buyer contact details unlocked after deposit, mark order as Dispatched (enter rider phone or select Digital/Direct Pickup fulfillment) -> status updates to `DISPATCHED`.
 6. **Release Escrow & Relayer DB Verification:**
    - In the buyer browser (`/order/<orderId>` with saved `buyerToken`, or after opening `#buyer=<buyerToken>` in another browser), click `"Confirm Delivery & Release"`.
-   - Check Railway relayer logs: confirm `release DB verification: ENABLED (ZCASH_RELAYER_VERIFY_DB=true)` and `POST /api/release` broadcasts the real shielded payout TXID, transitioning the order to `FUNDS_RELEASED`.
+   - Check Railway relayer logs: confirm `release DB verification: ENABLED` and `POST /api/release` broadcasts the real shielded payout TXID, transitioning the order to `FUNDS_RELEASED`.
    - Check block explorer link (`testnet.zcashexplorer.app`) to verify payout arrival.
 7. **Sync from Another Device:**
-   - On a clean browser, test `"Sync from Another Device"` in `RecentDeals` by pasting either your `?sellerToken=...` link or `/order/<id>#buyer=<token>` release link -> verify orders restore properly.
+   - On a clean browser, test `"Sync from Another Device"` in `RecentDeals` by pasting either your `#sellerToken=...` link or `/order/<id>#buyer=<token>` release link -> verify orders restore properly.
