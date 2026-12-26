@@ -50,6 +50,7 @@ export async function GET(
   }
 
   const readRole = await checkOrderReadAuth(request, hydrated.order, admin);
+  const isAuthorized = readRole === "buyer" || readRole === "seller";
   const safeNotes = sanitizeDeliveryNotesForRole(
     hydrated.order.delivery_notes,
     readRole,
@@ -65,15 +66,21 @@ export async function GET(
       receiving_address: hydrated.receivingAddress,
       address_index: hydrated.addressIndex,
       expected_amount_zatoshis: hydrated.expectedAmountZatoshis,
-      verified_amount_zatoshis: hydrated.verifiedAmountZatoshis,
+      ...(isAuthorized
+        ? { verified_amount_zatoshis: hydrated.verifiedAmountZatoshis }
+        : {}),
       required_confirmations: hydrated.requiredConfirmations,
       payment_expires_at: hydrated.paymentExpiresAt,
       block_height: hydrated.blockHeight,
       reorg_count: hydrated.reorgCount,
       confirmations: hydrated.order.confirmations ?? 0,
-      deposit_txid: hydrated.order.deposit_txid,
-      fund_txid: hydrated.order.fund_txid,
-      release_txid: hydrated.order.release_txid,
+      ...(isAuthorized
+        ? {
+            deposit_txid: hydrated.order.deposit_txid,
+            fund_txid: hydrated.order.fund_txid,
+            release_txid: hydrated.order.release_txid,
+          }
+        : {}),
       delivery_notes: safeNotes,
     },
     { headers: { "Cache-Control": "no-store, max-age=0" } }

@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes, timingSafeEqual } from "crypto";
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
 import type { EscrowOrder } from "@/lib/supabase";
@@ -778,6 +778,7 @@ export async function createEscrowOrderTransactional(
   const { data: order, error: insertError } = await admin
     .from("escrow_orders")
     .insert({
+      id: randomUUID(),
       item_title: input.itemTitle,
       amount: input.amount,
       delivery_fee: input.deliveryFee,

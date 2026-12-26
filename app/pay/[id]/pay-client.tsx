@@ -171,9 +171,13 @@ export function PayClient({ initialOrder }: PayClientProps) {
 
     const interval = window.setInterval(async () => {
       try {
+        const savedBuyerToken = getSavedBuyerOrderToken(order.id);
         const res = await fetch(`/api/orders/${encodeURIComponent(order.id)}/status?ts=${Date.now()}`, {
           cache: "no-store",
-          headers: { "Cache-Control": "no-cache" },
+          headers: {
+            "Cache-Control": "no-cache",
+            ...(savedBuyerToken ? { "x-buyer-token": savedBuyerToken } : {}),
+          },
         });
         if (!res.ok) return;
         const data = (await res.json()) as {

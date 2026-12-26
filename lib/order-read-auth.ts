@@ -22,6 +22,9 @@ export function sanitizeDeliveryNotesForRole(
     delete sanitizedMeta.dispute_thread;
     delete sanitizedMeta.submitted_txid;
     delete sanitizedMeta.submitted_txid_at;
+    delete sanitizedMeta.verified_amount_zatoshis;
+    delete sanitizedMeta.payout_txid;
+    delete sanitizedMeta.payout_explorer_url;
   }
   return mergeOrderMetadata(userNotes || null, sanitizedMeta);
 }
